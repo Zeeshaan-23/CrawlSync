@@ -200,3 +200,73 @@ func TestURLManager_ConcurrentTrySchedule(t *testing.T) {
 		seenSeqs[u.Sequence] = true
 	}
 }
+
+// TestURLManager_DeterministicDuplicateTargetConcurrency verifies that when multiple concurrent
+// goroutines race to schedule the exact same normalized URL (with various raw syntaxes), exactly
+// one goroutine succeeds, zero duplicates are created, and no sequence gaps occur.
+func TestURLManager_DeterministicDuplicateTargetConcurrency(t *testing.T) {
+	mgr := NewManager()
+
+	const numGoroutines = 100
+	var successfulSchedules int64
+	var failedSchedules int64
+
+	var wg sync.WaitGroup
+	wg.Add(numGoroutines)
+
+	startBarrier := make(chan struct{})
+
+	// Syntactic variants of the exact same target URL
+	variants := []string{
+		"http://127.0.0.1:9000/shared.html",
+		"HTTP://127.0.0.1:9000/shared.html",
+		"http://127.0.0.1:9000/shared.html#section1",
+		"http://127.0.0.1:9000/shared.html#header",
+		"http://127.0.0.1:9000/./shared.html",
+		"http://127.0.0.1:9000/docs/../shared.html",
+	}
+
+	for i := 0; i < numGoroutines; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-startBarrier
+
+			rawURL := variants[idx%len(variants)]
+			scheduled, _, err := mgr.TrySchedule(rawURL, 1)
+			if err != nil {
+				t.Errorf("unexpected TrySchedule error: %v", err)
+				return
+			}
+
+			if scheduled {
+				atomic.AddInt64(&successfulSchedules, 1)
+			} else {
+				atomic.AddInt64(&failedSchedules, 1)
+			}
+		}(i)
+	}
+
+	close(startBarrier)
+	wg.Wait()
+
+	if successfulSchedules != 1 {
+		t.Fatalf("expected exactly 1 successful schedule, got %d", successfulSchedules)
+	}
+	if failedSchedules != numGoroutines-1 {
+		t.Fatalf("expected %d failed schedules (duplicates), got %d", numGoroutines-1, failedSchedules)
+	}
+
+	snap := mgr.Snapshot()
+	if snap.Stats.TotalDiscovered != 1 {
+		t.Fatalf("expected 1 discovered URL, got %d", snap.Stats.TotalDiscovered)
+	}
+	if len(snap.URLs) != 1 {
+		t.Fatalf("expected 1 URL record in snapshot, got %d", len(snap.URLs))
+	}
+	if snap.URLs[0].Sequence != 1 {
+		t.Fatalf("expected sequence 1, got %d", snap.URLs[0].Sequence)
+	}
+	if snap.URLs[0].Normalized != "http://127.0.0.1:9000/shared.html" {
+		t.Fatalf("expected normalized URL http://127.0.0.1:9000/shared.html, got %s", snap.URLs[0].Normalized)
+	}
+}

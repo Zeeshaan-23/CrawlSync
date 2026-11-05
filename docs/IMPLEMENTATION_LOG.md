@@ -468,3 +468,30 @@
   - `node -c web/js/*.js`: PASSED (0 syntax errors)
   - `test_dashboard_e2e.mjs`: ALL 14 E2E SCENARIOS PASSED (static serving, API precedence, crawl start, worker monitor, live telemetry, doughnut chart data, pause/resume, manual checkpointing, graceful stop, and URL explorer pagination/sorting/filtering).
 
+---
+
+## Phase 9: Performance Benchmarking & Worker Scalability
+
+- **Date:** 2026-11-05
+- **Status:** Verified (All 48 benchmark runs completed with 100% completion, 0 errors, `go test -race` clean, `go vet` clean)
+- **Files Created/Modified:**
+  - `benchmarks/run_benchmarks.py`: Automated benchmarking harness managing test server lifecycles, executing sequential isolated crawls, gathering metrics, exporting CSV/JSON metadata, and plotting Matplotlib charts.
+  - `benchmarks/README.md`: Harness documentation, formulas, and reproduction instructions.
+  - `benchmarks/results/raw_results.csv`: Complete run-by-run dataset across all 48 runs (8 warm-up + 40 measured runs).
+  - `benchmarks/results/summary_results.csv`: Statistical summary table for the 8 configurations (workers $W \in \{1, 2, 4, 8\}$ under $20\text{ ms}$ and $100\text{ ms}$ server delay).
+  - `benchmarks/results/benchmark_metadata.json`: Machine-readable metadata including hardware environment, software versions, and run results.
+  - `benchmarks/results/figures/crawl_time_vs_workers.png`: Chart plotting total crawl duration against worker count.
+  - `benchmarks/results/figures/throughput_vs_workers.png`: Chart plotting throughput (pages/sec) against worker count.
+  - `benchmarks/results/figures/speedup_vs_workers.png`: Chart plotting measured speedup vs. ideal linear speedup.
+  - `benchmarks/results/figures/efficiency_vs_workers.png`: Chart plotting parallel efficiency (%) vs. worker count.
+  - `docs/PERFORMANCE_BENCHMARK.md`: Comprehensive academic benchmark report with 16 required sections, statistical analysis, and Operating Systems concept mappings (Amdahl's law, I/O-bound concurrency, G-M-P scheduling, critical section contention).
+  - `README.md`: Added Section 13 ("Performance Benchmarking") with empirical summary table, reproduction command, and documentation links; renumbered subsequent sections.
+  - `PROJECT_CONTEXT.md`: Updated Status Tracker marking Phase 9 as `Verified`.
+  - `docs/REPORT_FACTS.md`: Updated Section 15 with verified empirical tables, speedup data, and reproducible file citations.
+
+- **Verification Output:**
+  - All 48 benchmark runs: COMPLETED (40 measured + 8 warm-up, 0 errors, 100% crawl completion: 38 completed URLs, 4 failed links, 42 total discovered URLs)
+  - `go vet ./...`: PASSED (0 warnings)
+  - `go test -count=1 -race ./...`: ALL PASSED across all packages (156 tests, 0 data races)
+
+

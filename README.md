@@ -463,7 +463,44 @@ node scratch/test_stage1_e2e.mjs
 
 ---
 
-## 13. Troubleshooting
+## 13. Performance Benchmarking
+
+CrawlSync includes an automated, statistically rigorous benchmarking harness to empirically measure how worker pool scaling affects crawl duration, throughput, speedup, and parallel efficiency.
+
+The crawler was evaluated across 8 configurations (worker counts $W \in \{1, 2, 4, 8\}$ under $20\text{ ms}$ and $100\text{ ms}$ artificial server latencies per request) against the local test website (37 HTML files on disk, yielding 38 completed URLs per crawl including `/` and `/index.html`; 1 warm-up run + 5 measured runs per configuration, totaling 48 runs).
+
+### Empirical Results Summary
+
+| Workers ($W$) | Server Delay | Mean Duration | Throughput | Measured Speedup | Parallel Efficiency |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **1** | 20 ms | 1.213 s | 31.35 PPS | 1.00x | 100.0% |
+| **2** | 20 ms | 0.675 s | 56.61 PPS | 1.80x | 89.9% |
+| **4** | 20 ms | 0.395 s | 96.76 PPS | 3.07x | 76.9% |
+| **8** | 20 ms | 0.250 s | 152.75 PPS | 4.86x | 60.7% |
+| **1** | 100 ms | 4.747 s | 8.01 PPS | 1.00x | 100.0% |
+| **2** | 100 ms | 2.569 s | 14.82 PPS | 1.85x | 92.4% |
+| **4** | 100 ms | 1.398 s | 27.22 PPS | 3.40x | 84.9% |
+| **8** | 100 ms | 0.844 s | 45.03 PPS | 5.62x | 70.3% |
+
+### Key Concurrency Takeaways:
+1. **Concurrency Benefits I/O-Dominated Workloads:** Under 100 ms server latency, the duration of each request is dominated by network socket waiting. The Go runtime overlaps this idle wait time efficiently across goroutines, achieving **5.62x speedup** with 8 workers (vs. 4.86x at 20 ms).
+2. **Near-Linear Initial Scaling:** Moving from 1 to 2 workers achieves near-linear acceleration (**89.9%** and **92.4%** parallel efficiency).
+3. **Diminishing Returns (Amdahl's Law):** At 8 workers, efficiency settles at 60–70% due to serial bottlenecks (seed discovery ramp-up, queue drainage, and mutex synchronization in `URLManager`).
+
+### How to Run the Benchmark Harness:
+```bash
+# Execute the complete automated benchmark suite
+python benchmarks/run_benchmarks.py
+```
+This automatically manages test servers, executes isolated runs, exports raw and summary CSVs, generates JSON metadata, and plots 4 high-resolution charts in `benchmarks/results/figures/`.
+
+For complete experimental details, mathematical derivations, and Operating Systems concept mappings, see:
+- Full Benchmark Report: [`docs/PERFORMANCE_BENCHMARK.md`](file:///d:/College/Sem%205/CrawlSync/docs/PERFORMANCE_BENCHMARK.md)
+- Benchmark Suite Documentation: [`benchmarks/README.md`](file:///d:/College/Sem%205/CrawlSync/benchmarks/README.md)
+
+---
+
+## 14. Troubleshooting
 
 ### 1. Port Already in Use (`bind: address already in use` / `WinError 10048`)
 - **Cause:** Another instance of CrawlSync or an existing application is already using port `8080` (for the server) or port `9000` (for the test server).
@@ -501,7 +538,7 @@ node scratch/test_stage1_e2e.mjs
 
 ---
 
-## 14. Limitations
+## 15. Limitations
 
 CrawlSync is intentionally designed as an academic demonstration of Operating Systems concurrency rather than a commercial web crawler:
 
@@ -512,11 +549,13 @@ CrawlSync is intentionally designed as an academic demonstration of Operating Sy
 
 ---
 
-## 15. Academic Context: Operating Systems Concepts Demonstrated
+## 16. Academic Context: Operating Systems Concepts Demonstrated
 
 | Operating Systems Concept | Real Implementation in CrawlSync |
 | :--- | :--- |
 | **Multithreading & Concurrency** | Bounded worker pool of goroutines executing overlapping network I/O in `internal/controller/worker.go`. |
+| **Amdahl's Law & Speedup Limits** | Measured speedup plateaus at 4.86x–5.62x due to serial bottlenecks (seed discovery ramp-up, queue drainage, and mutex locking) documented in `docs/PERFORMANCE_BENCHMARK.md`. |
+| **I/O-Bound Concurrency Scaling** | Demonstrated empirically: 100ms artificial network latency yields higher speedup (5.62x) and efficiency (70.3%) than 20ms latency (4.86x / 60.7%). |
 | **Producer-Consumer Pattern** | Buffered Go channels (`jobsChan`, `resultsChan`) decoupling work generation from execution in `internal/controller/controller.go`. |
 | **Critical Sections & Mutual Exclusion** | `sync.Mutex` and `sync.RWMutex` protecting shared in-memory registries in `internal/urlmanager/manager.go`. |
 | **Deadlock Avoidance** | Coffman circular wait eliminated by streaming discovered child URLs through a separate results pipeline. |
@@ -529,7 +568,7 @@ CrawlSync is intentionally designed as an academic demonstration of Operating Sy
 
 ---
 
-## 16. Course Attribution
+## 17. Course Attribution
 
 Developed for the **Operating Systems End-Term Project (Semester 5)**.  
 Built for academic exploration of concurrent systems programming, synchronization, and storage durability.

@@ -153,6 +153,14 @@ class DelayedCrawlTestHandler(BaseHTTPRequestHandler):
                 disk_path = os.path.realpath(os.path.join(site_dir, cand))
                 # Security: prevent path traversal outside site_dir
                 if os.path.commonpath([real_site_dir, disk_path]) == real_site_dir:
+                    if os.path.isdir(disk_path):
+                        dir_index = os.path.join(disk_path, "index.html")
+                        if os.path.isfile(dir_index):
+                            try:
+                                with open(dir_index, "rb") as f:
+                                    return os.path.join(cand, "index.html"), f.read()
+                            except OSError:
+                                pass
                     if os.path.isfile(disk_path):
                         try:
                             with open(disk_path, "rb") as f:
