@@ -4,12 +4,18 @@
 data/
 new/
 scratch/
+benchmarks/runs/
 
 # Checkpoints and crawl history
 **/checkpoints/
 checkpoint.json
 checkpoint.prev.json
 *.checkpoint.json
+
+# Explicitly preserve intentional deliverables
+!benchmarks/results/
+!testsite/fixtures/
+!docs/screenshots/
 
 # ==========================================
 # Logs and Temporary Files
@@ -26,6 +32,7 @@ logs/
 # ==========================================
 # Go Build and Test Artifacts
 # ==========================================
+crawlsync
 *.exe
 *.exe~
 *.dll
@@ -84,6 +91,15 @@ ehthumbs.db
 __pycache__/
 *.py[cod]
 *$py.class
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # ==========================================
 # JavaScript / Node
