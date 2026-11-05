@@ -451,7 +451,14 @@ python scratch/verify_testsite.py
 
 # 5. Run full end-to-end crawl and interactive Chrome CDP pagination test
 node scratch/test_stage1_e2e.mjs
+
+# 6. Run duplicate URL detection multi-worker integration suite (4 and 8 workers)
+python scratch/test_duplicate_detection.py
 ```
+
+### Dedicated Duplicate Detection & Single-Schedule Verification:
+For complete methodology, HTTP request log analysis, unit concurrency barrier tests (100 goroutines), and multi-worker trial data proving that shared URLs are scheduled, requested, and downloaded exactly once, see:
+- Duplicate URL Detection Test Report: [`docs/DUPLICATE_DETECTION_TEST.md`](docs/DUPLICATE_DETECTION_TEST.md)
 
 ### What These Tests Validate:
 - **`internal/controller`:** Worker pool dispatching, dynamic channel select multiplexing, empty queue termination, deterministic pause/resume semantics, and graceful shutdown.
@@ -495,8 +502,8 @@ python benchmarks/run_benchmarks.py
 This automatically manages test servers, executes isolated runs, exports raw and summary CSVs, generates JSON metadata, and plots 4 high-resolution charts in `benchmarks/results/figures/`.
 
 For complete experimental details, mathematical derivations, and Operating Systems concept mappings, see:
-- Full Benchmark Report: [`docs/PERFORMANCE_BENCHMARK.md`](file:///d:/College/Sem%205/CrawlSync/docs/PERFORMANCE_BENCHMARK.md)
-- Benchmark Suite Documentation: [`benchmarks/README.md`](file:///d:/College/Sem%205/CrawlSync/benchmarks/README.md)
+- Full Benchmark Report: [`docs/PERFORMANCE_BENCHMARK.md`](docs/PERFORMANCE_BENCHMARK.md)
+- Benchmark Suite Documentation: [`benchmarks/README.md`](benchmarks/README.md)
 
 ---
 

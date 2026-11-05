@@ -22,7 +22,7 @@ The objective of this integration test is to empirically and deterministically p
 
 ## 2. Test Website Structure
 
-A dedicated, isolated test fixture was constructed at [`testsite/fixtures/duplicate-test/`](file:///d:/College/Sem%205/CrawlSync/testsite/fixtures/duplicate-test/):
+A dedicated, isolated test fixture was constructed at [`testsite/fixtures/duplicate-test/`](../testsite/fixtures/duplicate-test/):
 
 ```text
 testsite/fixtures/duplicate-test/
@@ -81,7 +81,7 @@ Across these 3 referring pages, the crawler's HTML parser tokenizes and extracts
 CrawlSync prevents duplicate scheduling through a two-phase architecture: canonical normalization followed by an atomic test-and-set critical section.
 
 ### Phase 1: Canonical URL Normalization
-When a worker extracts `<a href="...">`, [`internal/parser/links.go`](file:///d:/College/Sem%205/CrawlSync/internal/parser/links.go) resolves relative paths against the page's base URL. Then, [`internal/urlmanager/normalize.go:NormalizeURL()`](file:///d:/College/Sem%205/CrawlSync/internal/urlmanager/normalize.go#L27) applies canonicalization rules:
+When a worker extracts `<a href="...">`, [`internal/parser/links.go`](../internal/parser/links.go) resolves relative paths against the page's base URL. Then, [`internal/urlmanager/normalize.go:NormalizeURL()`](../internal/urlmanager/normalize.go#L27) applies canonicalization rules:
 - Converts scheme and host to lowercase (`HTTP` $\rightarrow$ `http`).
 - Strips default ports (`:80` for HTTP, `:443` for HTTPS).
 - Resolves `.` and `..` path segments (converting `./shared.html` to `/shared.html`).
@@ -94,7 +94,7 @@ http://127.0.0.1:9022/fixtures/duplicate-test/shared.html
 ```
 
 ### Phase 2: Atomic Test-and-Set Critical Section
-In [`internal/urlmanager/manager.go:TrySchedule()`](file:///d:/College/Sem%205/CrawlSync/internal/urlmanager/manager.go#L85-L124):
+In [`internal/urlmanager/manager.go:TrySchedule()`](../internal/urlmanager/manager.go#L85-L124):
 ```go
 func (m *Manager) TrySchedule(rawURL string, depth int) (bool, string, error) {
     normURL, err := NormalizeURL(rawURL)
@@ -129,7 +129,7 @@ func (m *Manager) TrySchedule(rawURL string, depth int) (bool, string, error) {
 ```
 
 ### Single-Owner Job Dispatch
-In [`internal/controller/controller.go:scheduleDiscoveredLinks()`](file:///d:/College/Sem%205/CrawlSync/internal/controller/controller.go#L622-L646):
+In [`internal/controller/controller.go:scheduleDiscoveredLinks()`](../internal/controller/controller.go#L622-L646):
 Only when `TrySchedule()` returns `newlyScheduled == true` does the Controller append the URL into `pendingJobs`. When subsequent workers return results containing the same link, `TrySchedule()` returns `false`, causing the Controller to discard the duplicate without queueing it.
 
 ---
@@ -148,7 +148,7 @@ Only when `TrySchedule()` returns `newlyScheduled == true` does the Controller a
 
 ## 6. HTTP Request Log Evidence
 
-The Python test HTTP server ([`testsite/server.py`](file:///d:/College/Sem%205/CrawlSync/testsite/server.py)) independently logs every incoming request before processing.
+The Python test HTTP server ([`testsite/server.py`](../testsite/server.py)) independently logs every incoming request before processing.
 
 ### Server Log Excerpt for Run 1:
 ```text
@@ -173,7 +173,7 @@ Despite being discovered 4 times in HTML markup, the server received **exactly 1
 
 ## 7. URL Manager Record Evidence
 
-Inspecting the committed [`checkpoint.json`](file:///d:/College/Sem%205/CrawlSync/data/checkpoints/checkpoint.json) produced by CrawlSync confirms that internal URL tracking maintains single-record integrity:
+Inspecting the committed [`checkpoint.json`](../data/checkpoints/checkpoint.json) produced by CrawlSync confirms that internal URL tracking maintains single-record integrity:
 
 ```json
 {
@@ -245,7 +245,64 @@ The test harness executed 10 sequential crawl repetitions across 4 and 8 workers
 
 ---
 
-## 10. Dashboard Verification
+## 10. Audit Investigation: The "Run 8" Inconsistency and Discovery Accounting
+
+During the final project documentation audit, an inconsistency was identified in an earlier chat presentation table where Run 8 displayed `1` under the "Discoveries" column instead of `4`. A rigorous evidence-based audit was conducted to resolve this discrepancy.
+
+### Audit Findings for the Six Investigation Questions:
+
+1. **What exactly does the `discoveries` metric measure?**
+   - The `discoveries` metric measures the total number of hyperlink references pointing to `shared.html` that are parsed from the HTML source documents of all referring pages in the graph (`index.html` $\times 1$, `page-a.html` $\times 1$, `page-b.html` $\times 2$).
+   - It represents the raw inbound degree of the target node in the web graph before canonical deduplication.
+   - In the updated test harness, this metric is dynamically calculated at runtime by parsing all downloaded HTML source files saved to disk during each individual crawl run, rather than relying solely on static fixture constants.
+
+2. **Why did Run 8 report one discovery in the earlier presentation?**
+   - In the committed `docs/DUPLICATE_DETECTION_TEST.md` (line 234) and the raw test output `scratch/duplicate_test_results.json`, Run 8 recorded `discoveries: 4`.
+   - The reported single discovery was an isolated manual typographical transcription error in the summary table rendered in the previous chat response (`| **8** | 8 | 1 | 1 | 1 | 1 | **PASS** |`).
+   - The underlying test execution, raw JSON record, and checkpoint all confirmed that exactly 4 link discoveries occurred.
+
+3. **Did all four source pages actually get fetched in Run 8?**
+   - **Yes.** Examination of the Python HTTP server logs and the committed `checkpoint.json` for Run 8 confirms that all 4 pages in the fixture were successfully requested, returned HTTP 200 OK, and saved to disk:
+     - `index.html` (HTTP 200 OK, 572 bytes)
+     - `page-a.html` (HTTP 200 OK, 408 bytes)
+     - `page-b.html` (HTTP 200 OK, 538 bytes)
+     - `shared.html` (HTTP 200 OK, 378 bytes)
+   - The checkpoint stats confirmed `stats.completed == 4` and `len(urls) == 4`.
+
+4. **Were all four links parsed and passed through the URL scheduling logic?**
+   - **Yes.** The HTML tokenizer in [`internal/parser/links.go`](../internal/parser/links.go) extracted all 4 anchor tags across the 3 referring pages. Each worker emitted these URLs in `CrawlResult.DiscoveredLinks`.
+   - In [`internal/controller/controller.go:scheduleDiscoveredLinks()`](../internal/controller/controller.go#L622-L646), each discovered link was evaluated via `urlManager.TrySchedule()`.
+   - The first invocation successfully inserted `shared.html` (`newlyScheduled == true`); the subsequent 3 invocations were atomically rejected (`newlyScheduled == false`) and discarded.
+
+5. **Does the test harness correctly count duplicate scheduling attempts?**
+   - The test harness verifies duplicate suppression at three independent system boundaries:
+     - *HTTP Server Layer:* Verified that only 1 HTTP request reached the network socket for `shared.html`.
+     - *URL Manager Layer:* Verified that only 1 record exists in the checkpoint and state table.
+     - *Filesystem Storage Layer:* Verified that only 1 saved file artifact exists for `shared.html`.
+   - Additionally, the harness parses the downloaded referring pages to confirm that all 4 link instances existed in the fetched content.
+
+6. **Does the test genuinely verify duplicate detection under concurrent conditions?**
+   - **Yes, through two complementary validation mechanisms:**
+     - **Unit-Level Concurrency Barrier:** [`internal/urlmanager/manager_test.go:TestURLManager_DeterministicDuplicateTargetConcurrency`](../internal/urlmanager/manager_test.go#L204-L272) launches **100 concurrent goroutines** racing behind a closed-channel start barrier to schedule syntactic variations of the exact same URL (`shared.html`, `HTTP://...`, `./shared.html`, `#fragment`). The test deterministically verifies that `atomic.AddInt64` counts exactly 1 successful schedule and 99 rejected duplicates, with zero sequence gaps.
+     - **System-Level Multi-Worker Integration:** The integration test executes across 4 and 8 worker threads. With 8 workers exceeding the 4 total nodes in the graph, multiple workers are active simultaneously, proving that race conditions during concurrent crawl execution do not bypass deduplication.
+
+---
+
+## 11. Test Methodology and Limitations
+
+### Methodology Summary:
+- **Seed URL:** `http://127.0.0.1:9022/fixtures/duplicate-test/index.html`
+- **Target URL:** `http://127.0.0.1:9022/fixtures/duplicate-test/shared.html`
+- **Isolation:** Each run is launched against a dedicated HTTP server instance, writing to an isolated temporary scratch directory (`scratch/dup_runs/`), ensuring no checkpoint leakage between trials.
+- **Automated Harness:** Implemented in [`scratch/test_duplicate_detection.py`](../scratch/test_duplicate_detection.py).
+
+### Known Limitations:
+1. **Local Test Environment:** The integration tests run over local loopback (`127.0.0.1`) with sub-millisecond network latency. While this maximizes the probability of thread-level race conditions in Go memory, it does not simulate wide-area internet latency or TCP retransmissions.
+2. **Graph Size:** The fixture specifically isolates deduplication logic on a minimal 4-page topology. Larger, deep-graph deduplication is separately evaluated on the 37-page benchmark site.
+
+---
+
+## 12. Dashboard Verification
 
 The duplicate fixture was also crawled in CrawlSync's server daemon mode (`crawlsync --serve --port 8088`), verified via REST API and real Chrome browser automation:
 
@@ -263,11 +320,11 @@ The duplicate fixture was also crawled in CrawlSync's server daemon mode (`crawl
    - The "Total Discovered" metric card registered **4**, verifying that duplicate discoveries did not artificially inflate live telemetry metrics.
 3. **Screenshot Artifact:**
    - Captured in real headless Chrome at $1440 \times 900$ viewport.
-   - Saved artifact: [`docs/screenshots/screenshot_duplicate_detection_dashboard.png`](file:///d:/College/Sem%205/CrawlSync/docs/screenshots/screenshot_duplicate_detection_dashboard.png).
+   - Saved artifact: [`docs/screenshots/screenshot_duplicate_detection_dashboard.png`](screenshots/screenshot_duplicate_detection_dashboard.png).
 
 ---
 
-## 11. Final Conclusion
+## 13. Final Conclusion
 
 The integration test provides conclusive, multi-layered empirical proof of CrawlSync's duplicate detection capability:
 
