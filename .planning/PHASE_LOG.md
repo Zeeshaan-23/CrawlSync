@@ -21,6 +21,12 @@
      - Distributed topology (`DIST-01`) deferred to Phase 5 discussion (`/gsd-discuss-phase 5`).
    - Created `.planning/REQUIREMENTS.md` (11 v1 requirements mapped across 5 phases).
 
+3. **Automated Testing & CI/CD Pipeline Setup**
+   - Created `scripts/run_e2e_mock.py`: isolated mock-site E2E suite against `testsite/server.py` (37-page health check, 4-worker CLI crawl, duplicate-detection fixture crawl, and server-mode Start $\to$ Pause $\to$ Checkpoint $\to$ Resume $\to$ Completed lifecycle).
+   - Created `scripts/ci.ps1`: one-command local verification (`go vet ./...`, `go test -count=1 -race ./...`, and `python scripts/run_e2e_mock.py`).
+   - Created `.github/workflows/ci.yml`: GitHub Actions CI workflow running `gofmt`, `go vet`, `go test -count=1 -race ./...`, and `scripts/run_e2e_mock.py` on every push/PR to `main`.
+   - Verified `scripts/ci.ps1` passed end-to-end (exit code 0, all 6 tested Go packages green under `-race`, all 4 mock-site E2E checks green).
+
 ---
 
 ## Upcoming Phases
