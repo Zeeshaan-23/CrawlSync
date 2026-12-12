@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"crawlsync/internal/parser"
 )
 
 const (
@@ -31,14 +33,18 @@ type FetchResult struct {
 	Size       int64
 	Duration   time.Duration
 	Error      error
+	Retryable  bool
+	RetryAfter time.Duration
 }
 
 // Config specifies options for HTTP Fetcher.
 type Config struct {
-	Timeout     time.Duration
-	UserAgent   string
-	MaxBodySize int64
-	AllowLocal  bool // If false, disallows localhost and private RFC-1918/link-local IPs (SSRF safety)
+	Timeout        time.Duration
+	UserAgent      string
+	MaxBodySize    int64
+	AllowLocal     bool   // If false, disallows localhost and private RFC-1918/link-local IPs (SSRF safety)
+	SameDomainOnly bool   // If true, CheckRedirect rejects cross-domain redirects
+	SeedHost       string // Initial seed hostname for SameDomainOnly redirect checks
 }
 
 // Fetcher handles HTTP downloads with timeouts, size limits, and safety restrictions.
@@ -71,8 +77,13 @@ func New(cfg Config) *Fetcher {
 		KeepAlive: 30 * time.Second,
 	}
 
+	var proxyFunc func(*http.Request) (*url.URL, error)
+	if cfg.AllowLocal {
+		proxyFunc = http.ProxyFromEnvironment
+	}
+
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy: proxyFunc,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if !cfg.AllowLocal {
 				host, port, err := net.SplitHostPort(addr)
@@ -113,15 +124,42 @@ func New(cfg Config) *Fetcher {
 			if len(via) >= 10 {
 				return errors.New("stopped after 10 redirects")
 			}
-			// Enforce IP checks on redirects if local access is disallowed
-			if !cfg.AllowLocal {
-				host := req.URL.Hostname()
-				if host == "localhost" {
-					return errors.New("redirect to localhost blocked")
+
+			scheme := strings.ToLower(req.URL.Scheme)
+			if scheme != "http" && scheme != "https" {
+				return fmt.Errorf("redirect to unsupported scheme blocked: %s", req.URL.Scheme)
+			}
+
+			if cfg.SameDomainOnly {
+				baseHost := cfg.SeedHost
+				if baseHost == "" && len(via) > 0 {
+					baseHost = via[0].URL.Hostname()
 				}
-				ip := net.ParseIP(host)
-				if ip != nil && isDisallowedIP(ip) {
-					return fmt.Errorf("redirect to private IP blocked: %s", ip.String())
+				if baseHost != "" && !parser.IsSameDomain(baseHost, req.URL.Hostname()) {
+					return fmt.Errorf("cross-domain redirect blocked: %s -> %s", baseHost, req.URL.Hostname())
+				}
+			}
+
+			// Enforce DNS-resolved IP checks on redirects if local access is disallowed
+			if !cfg.AllowLocal {
+				host := strings.ToLower(req.URL.Hostname())
+				if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") {
+					return fmt.Errorf("redirect to disallowed host blocked: %s", host)
+				}
+				if ip := net.ParseIP(host); ip != nil {
+					if isDisallowedIP(ip) {
+						return fmt.Errorf("redirect to private IP blocked: %s", ip.String())
+					}
+					return nil
+				}
+				ips, err := net.DefaultResolver.LookupIP(req.Context(), "ip", host)
+				if err != nil {
+					return fmt.Errorf("redirect dns resolution failed for %s: %w", host, err)
+				}
+				for _, ip := range ips {
+					if isDisallowedIP(ip) {
+						return fmt.Errorf("redirect to private/local IP blocked: %s (%s)", host, ip.String())
+					}
 				}
 			}
 			return nil
@@ -197,6 +235,20 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) FetchResult {
 	defer resp.Body.Close()
 
 	res.StatusCode = resp.StatusCode
+
+	// Only 2xx status codes are treated as fetch success.
+	// Classify 429 and 5xx as retryable errors; all other non-2xx codes as permanent errors.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		res.Duration = time.Since(start)
+		if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599) {
+			res.Retryable = true
+			res.Error = fmt.Errorf("retryable HTTP status %d", resp.StatusCode)
+		} else {
+			res.Retryable = false
+			res.Error = fmt.Errorf("HTTP status %d", resp.StatusCode)
+		}
+		return res
+	}
 
 	// Verify Content-Type is HTML
 	contentType := resp.Header.Get("Content-Type")

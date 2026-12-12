@@ -15,11 +15,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "  PASS: All Go unit & race tests passed." -ForegroundColor Green
 
 Write-Host "=== [3/3] Running mock-site E2E suite ===" -ForegroundColor Cyan
-if ($StrictHttpErrors) {
-    python scripts/run_e2e_mock.py --strict-http-errors
-} else {
-    python scripts/run_e2e_mock.py
-}
+$null = $StrictHttpErrors
+python scripts/run_e2e_mock.py --strict-http-errors
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "`nALL LOCAL CI CHECKS PASSED." -ForegroundColor Green

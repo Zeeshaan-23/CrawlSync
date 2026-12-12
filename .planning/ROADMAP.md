@@ -12,7 +12,7 @@ CrawlSync transitions from a race-free single-node OS prototype into a productio
 
 Decimal phases appear between their surrounding integers in numeric order.
 
-- [ ] **Phase 1: Fetcher Correctness & SSRF Hardening** - Classify HTTP status codes accurately and close proxy, redirect, and IPv6 recovery SSRF gaps
+- [x] **Phase 1: Fetcher Correctness & SSRF Hardening** - Classify HTTP status codes accurately and close proxy, redirect, and IPv6 recovery SSRF gaps
 - [ ] **Phase 2: RFC 9309 robots.txt Compliance** - Fetch, cache, and enforce per-host `robots.txt` Allow/Disallow rules and `Crawl-delay` directives
 - [ ] **Phase 3: Per-Domain Rate Limiting & Retry/Backoff Scheduler** - Replace flat job queues with a non-blocking `HostFrontier` for per-domain pacing and checkpointed retries
 - [ ] **Phase 4: Distributed Interfaces & Storage Decoupling** - Extract `Frontier`, `URLStore`, and `SessionStore` interfaces and shard downloaded HTML storage by hash prefix
@@ -28,7 +28,11 @@ Decimal phases appear between their surrounding integers in numeric order.
   1. Crawling URLs that return HTTP 4xx or 5xx HTML error pages never saves those pages as crawled content or marks their URLs as `completed`, and distinguishes permanent `4xx` failures from retryable `429`/`5xx` statuses.
   2. When `AllowLocal` is false, `Fetcher` ignores environment HTTP proxy settings (`Proxy: nil`) and rejects redirects whose resolved target hostname points to a disallowed or private IP before following them.
   3. Checkpoint recovery (`isDisallowedHostname` in `internal/state/recovery.go`) accurately detects and rejects portless IPv6 loopback and private literals without failing on `net.SplitHostPort`.
-**Plans**: TBD
+**Plans**: 2 plans
+
+Plans:
+- [ ] 01-01-PLAN.md — Go fetcher status classification, SSRF proxy/redirect hardening, and IPv6 recovery fix (`FETCH-01`, `FETCH-02`, `FETCH-03`)
+- [ ] 01-02-PLAN.md — Mock-site HTML 404/500 routes and `--strict-http-errors` CI verification (`FETCH-01`)
 
 ### Phase 2: RFC 9309 robots.txt Compliance
 **Goal**: Crawler respects site-owner `robots.txt` rules and `Crawl-delay` directives per host without stampeding origin servers or bypassing SSRF controls.
@@ -38,7 +42,7 @@ Decimal phases appear between their surrounding integers in numeric order.
   1. Concurrent workers targeting the same host coalesce `/robots.txt` requests via `singleflight`, reusing `Fetcher`'s SSRF-safe transport, 500 KiB body cap, and 24-hour bounded LRU cache.
   2. Crawler enforces `Allow`/`Disallow` path matching per RFC 9309, treating `4xx` `/robots.txt` responses as allow-all and `5xx`/timeouts as fail-closed temporary disallow.
   3. Crawler extracts and caps `Crawl-delay` directives per host and surfaces `robots.txt`-blocked URLs in crawl stats and results.
-**Plans**: TBD
+**Plans**: 2/2 plans complete (01-01, 01-02) — Verified PASS (2026-12-12)
 
 ### Phase 3: Per-Domain Rate Limiting & Retry/Backoff Scheduler
 **Goal**: Concurrent workers pace requests per domain without blocking unrelated hosts or `Pause()`/`Stop()` controls, and transient failures retry reliably across runs and checkpoints.
@@ -48,7 +52,7 @@ Decimal phases appear between their surrounding integers in numeric order.
   1. `Controller.Run` dispatches only ready hosts from a single-owner `HostFrontier` (per-host queues, cooldown min-heap, and `politenessTimer`) so slow or cooling-down domains never block unrelated domains or `Pause()`/`Stop()` responsiveness.
   2. Per-domain token-bucket rate limiting (`golang.org/x/time/rate`) ensures `1–20` concurrent workers never exceed a host's configured or `Crawl-delay`-derived request rate.
   3. Transient errors (`429`, `502`, `503`, `504`, network timeouts) are rescheduled with `Retry-After` honoring and capped full-jitter exponential backoff, with `RetryCount` and `NextRetryAt` persisted across checkpoint and recovery.
-**Plans**: TBD
+**Plans**: 2/2 plans complete (01-01, 01-02) — Verified PASS (2026-12-12)
 
 ### Phase 4: Distributed Interfaces & Storage Decoupling
 **Goal**: Single-node scheduling, URL deduplication, session state, and page storage are decoupled behind clean Go interfaces and scalable disk sharding with full race-free parity.
@@ -57,7 +61,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 **Success Criteria** (what must be TRUE):
   1. `Controller`, `WorkerPool`, and `Fetcher` interact with scheduling, URL deduplication, and session state through `Frontier`, `URLStore`, and `SessionStore` interfaces while existing single-node behavior passes `go test -count=1 -race ./...`.
   2. Downloaded HTML files under `data/pages/` are stored in hash-prefix-sharded subdirectories rather than a single flat directory, avoiding filesystem directory-entry bottlenecks at scale.
-**Plans**: TBD
+**Plans**: 2/2 plans complete (01-01, 01-02) — Verified PASS (2026-12-12)
 
 ### Phase 5: Distributed Crawling Architecture
 **Goal**: CrawlSync scales horizontally across a Coordinator and stateless Worker nodes with host-partitioned politeness, durable task leases, and cluster observability in the dashboard.
@@ -68,7 +72,7 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. Stateless Worker nodes claim leased crawl tasks (`ACK`/`NACK`) with heartbeats so crashed or disconnected workers have their in-flight URLs safely reclaimed and rescheduled.
   3. Shared or partitioned `RobotsCache` and atomic push-time URL deduplication prevent duplicate crawls and `/robots.txt` stampedes across worker nodes.
   4. The monitoring dashboard displays cluster-wide crawl progress, active worker nodes/heartbeats, and per-domain politeness and retry state.
-**Plans**: TBD
+**Plans**: 2/2 plans complete (01-01, 01-02) — Verified PASS (2026-12-12)
 **UI hint**: yes
 
 ## Progress

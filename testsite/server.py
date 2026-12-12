@@ -17,6 +17,7 @@ Features:
 
 import argparse
 import datetime
+import html
 import os
 import sys
 import threading
@@ -196,16 +197,37 @@ class DelayedCrawlTestHandler(BaseHTTPRequestHandler):
             print(f"[{self._get_timestamp()}] [{thread_name}] DELAY: Sleeping {delay:.2f}s before responding to {requested_path}...", flush=True)
             time.sleep(delay)
 
-        filename, body = self._resolve_page(requested_path)
         self.close_connection = True
         elapsed = time.time() - start_time
         ts_finished = self._get_timestamp()
 
+        if requested_path.split("?", 1)[0] == "/status-500":
+            err_body = (
+                "<!DOCTYPE html><html><head><title>500 Internal Server Error</title></head>"
+                "<body><h1>500 Internal Server Error</h1><p>Simulated server failure.</p></body></html>\n"
+            ).encode("utf-8")
+            self.send_response(HTTPStatus.INTERNAL_SERVER_ERROR)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(err_body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if not is_head:
+                self.wfile.write(err_body)
+            print(f"[{ts_finished}] [{thread_name}] RESPONSE: 500 INTERNAL SERVER ERROR for {requested_path} (elapsed: {elapsed:.3f}s)", flush=True)
+            return
+
+        filename, body = self._resolve_page(requested_path)
+
         if body is None:
-            # 404 Not Found (returned as text/plain so crawler error handling detects failed download)
-            not_found_msg = f"404 Not Found: The requested URL {requested_path} does not exist on this test server.\n".encode("utf-8")
+            # 404 Not Found (returned as text/html to verify crawler status-code handling)
+            not_found_msg = (
+                "<!DOCTYPE html><html><head><title>404 Not Found</title></head>"
+                "<body><h1>404 Not Found</h1>"
+                f"<p>The requested URL {html.escape(requested_path)} does not exist on this test server.</p>"
+                "</body></html>\n"
+            ).encode("utf-8")
             self.send_response(HTTPStatus.NOT_FOUND)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(not_found_msg)))
             self.send_header("Connection", "close")
             self.end_headers()

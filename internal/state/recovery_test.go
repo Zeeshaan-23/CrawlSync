@@ -519,3 +519,32 @@ func TestRecovery_Validation_WindowsPathTraversalRejected(t *testing.T) {
 		t.Errorf("expected security violation error, got: %v", err)
 	}
 }
+
+func TestIsDisallowedHostname(t *testing.T) {
+	tests := []struct {
+		host string
+		want bool
+	}{
+		{host: "", want: true},
+		{host: "localhost", want: true},
+		{host: "printer.local", want: true},
+		{host: "::1", want: true},
+		{host: "fe80::1", want: true},
+		{host: "[::1]", want: true},
+		{host: "[::1]:8080", want: true},
+		{host: "127.0.0.1", want: true},
+		{host: "127.0.0.1:8080", want: true},
+		{host: "10.0.0.1", want: true},
+		{host: "192.168.1.1", want: true},
+		{host: "2001:db8::1", want: false},
+		{host: "93.184.216.34", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.host, func(t *testing.T) {
+			if got := isDisallowedHostname(tc.host); got != tc.want {
+				t.Errorf("isDisallowedHostname(%q) = %v, want %v", tc.host, got, tc.want)
+			}
+		})
+	}
+}

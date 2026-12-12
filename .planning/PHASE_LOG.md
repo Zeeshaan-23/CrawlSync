@@ -27,6 +27,33 @@
    - Created `.github/workflows/ci.yml`: GitHub Actions CI workflow running `gofmt`, `go vet`, `go test -count=1 -race ./...`, and `scripts/run_e2e_mock.py` on every push/PR to `main`.
    - Verified `scripts/ci.ps1` passed end-to-end (exit code 0, all 6 tested Go packages green under `-race`, all 4 mock-site E2E checks green).
 
+4. **Phase 1 Discussion (`/gsd-discuss-phase 1`)**
+   - Locked Phase 1 implementation decisions in `.planning/phases/01-fetcher-correctness-ssrf-hardening/01-CONTEXT.md`:
+     - `FETCH-01`: `2xx` = success, `429`/`5xx` = retryable error, other `4xx` = permanent error (never saved/completed).
+     - `FETCH-02`: `Proxy: nil` when `!AllowLocal`, DNS resolution in `CheckRedirect`, and blocking cross-domain redirects when `SameDomainOnly` is enabled.
+     - `FETCH-03`: Parse IPv6 literals before `net.SplitHostPort` in `isDisallowedHostname`.
+     - Mock-site CI: Add HTML `404`/`500` test route to `testsite/server.py` and enable `--strict-http-errors` in CI.
+
+5. **Phase 1 Planning & Plan Verification (`/gsd-plan-phase 1`)**
+   - Researched exact call sites in `.planning/phases/01-fetcher-correctness-ssrf-hardening/01-RESEARCH.md`.
+   - Created 2-wave plan:
+     - `01-01-PLAN.md` (Wave 1): `FETCH-01` status classification, `FETCH-02` SSRF proxy/redirect + `SameDomainOnly` redirect check, `FETCH-03` IPv6 recovery fix + Go unit tests.
+     - `01-02-PLAN.md` (Wave 2): HTML 404/500 routes in `testsite/server.py` and `--strict-http-errors` E2E verification in `scripts/run_e2e_mock.py`, `scripts/ci.ps1`, and `.github/workflows/ci.yml`.
+   - Verified by `gsd-plan-checker`: **PASS** (0 blockers, 0 warnings).
+
+6. **Phase 1 Execution & Verification (`/gsd-execute-phase 1`)**
+   - **Wave 1 (`01-01-SUMMARY.md`):**
+     - `internal/fetcher/fetcher.go`: Added `Retryable bool` and `RetryAfter time.Duration` on `FetchResult`; classified `200..299` vs retryable `429`/`5xx` vs permanent `4xx`/non-2xx before `isHTMLContentType` / `io.ReadAll`; disabled `http.ProxyFromEnvironment` (`Proxy: nil`) when `!AllowLocal`; added fail-closed DNS IP resolution and `SameDomainOnly` (`parser.IsSameDomain`) enforcement in `CheckRedirect`.
+     - `internal/controller/controller.go`: Passed `SameDomainOnly` and `SeedHost` from `NewController` into `fetcher.Config`.
+     - `internal/state/recovery.go`: Parsed `net.ParseIP(strings.Trim(h, "[]"))` before `net.SplitHostPort` in `isDisallowedHostname`.
+     - Added unit tests in `internal/fetcher/fetcher_test.go` and `internal/state/recovery_test.go`.
+   - **Wave 2 (`01-02-SUMMARY.md`):**
+     - `testsite/server.py`: Switched 404 responses to `text/html; charset=utf-8` and added dynamic `/status-500` HTML route (preserving 37 static `.html` files and 42 discovered URLs).
+     - `scripts/run_e2e_mock.py`, `scripts/ci.ps1`, `.github/workflows/ci.yml`: Added `/status-500` E2E test (`status == "failed"`, `status_code == 500`, 0 saved `.html` files) and enabled `--strict-http-errors` in local and GitHub Actions CI.
+   - **Verification (`01-VERIFICATION.md`):**
+     - `gsd-verifier`: **PASS** (7/7 must-haves verified).
+     - `scripts/ci.ps1`: **PASS** (`go vet ./...`, `go test -count=1 -race ./...` across all 6 tested packages, and all 5 E2E checks).
+
 ---
 
 ## Upcoming Phases

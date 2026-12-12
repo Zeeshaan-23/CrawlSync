@@ -9,9 +9,9 @@ Requirements for completing the single-node polite/resilient crawler and transit
 
 ### Fetcher Correctness & SSRF Hardening
 
-- [ ] **FETCH-01**: `Fetcher.Fetch` classifies HTTP status codes (`2xx` success vs permanent `4xx` vs retryable `429`/`5xx`), never saving or marking `4xx`/`5xx` HTML error pages as `completed`
-- [ ] **FETCH-02**: `Fetcher` disables `http.ProxyFromEnvironment` (`Proxy: nil`) when `AllowLocal` is false and resolves/validates redirect target hostnames in `CheckRedirect` before following redirects
-- [ ] **FETCH-03**: Recovery SSRF check (`isDisallowedHostname` in `internal/state/recovery.go`) correctly parses portless IPv6 literals via `net.ParseIP` before calling `net.SplitHostPort`
+- [x] **FETCH-01**: `Fetcher.Fetch` classifies HTTP status codes (`2xx` success vs permanent `4xx` vs retryable `429`/`5xx`), never saving or marking `4xx`/`5xx` HTML error pages as `completed`
+- [x] **FETCH-02**: `Fetcher` disables `http.ProxyFromEnvironment` (`Proxy: nil`) when `AllowLocal` is false and resolves/validates redirect target hostnames in `CheckRedirect` before following redirects
+- [x] **FETCH-03**: Recovery SSRF check (`isDisallowedHostname` in `internal/state/recovery.go`) correctly parses portless IPv6 literals via `net.ParseIP` before calling `net.SplitHostPort`
 
 ### Politeness & `robots.txt` Compliance
 
@@ -57,9 +57,9 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| FETCH-01 | Phase 1 | Pending |
-| FETCH-02 | Phase 1 | Pending |
-| FETCH-03 | Phase 1 | Pending |
+| FETCH-01 | Phase 1 | Complete |
+| FETCH-02 | Phase 1 | Complete |
+| FETCH-03 | Phase 1 | Complete |
 | POLITE-01 | Phase 2 | Pending |
 | POLITE-02 | Phase 2 | Pending |
 | SCHED-01 | Phase 3 | Pending |

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"path/filepath"
 	"sync"
 	"time"
@@ -141,10 +142,17 @@ func NewController(cfg Config, mgr *urlmanager.Manager) (*Controller, error) {
 		mgr = urlmanager.NewManager()
 	}
 
+	var seedHost string
+	if parsed, err := url.Parse(cfg.StartURL); err == nil {
+		seedHost = parsed.Hostname()
+	}
+
 	f := fetcher.New(fetcher.Config{
-		Timeout:     cfg.RequestTimeout,
-		AllowLocal:  cfg.AllowLocal,
-		MaxBodySize: 5 * 1024 * 1024,
+		Timeout:        cfg.RequestTimeout,
+		AllowLocal:     cfg.AllowLocal,
+		MaxBodySize:    5 * 1024 * 1024,
+		SameDomainOnly: cfg.SameDomainOnly,
+		SeedHost:       seedHost,
 	})
 
 	wp := NewWorkerPool(cfg.WorkerCount, f, cfg.StorageDir, cfg.SameDomainOnly)

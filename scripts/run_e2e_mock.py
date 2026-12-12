@@ -105,7 +105,17 @@ def check_mock_site_health(root_dir: str, port: int) -> None:
         raise AssertionError("Expected 404 for nonexistent-page.html")
     except urllib.error.HTTPError as err:
         assert err.code == 404, f"Expected 404, got {err.code}"
-    print("  PASS: 37 HTML pages -> 200 OK, missing route -> 404")
+        ct = err.headers.get("Content-Type", "")
+        assert "text/html" in ct, f"Expected text/html Content-Type for 404, got {ct!r}"
+
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/status-500", timeout=5)
+        raise AssertionError("Expected 500 for /status-500")
+    except urllib.error.HTTPError as err:
+        assert err.code == 500, f"Expected 500, got {err.code}"
+        ct = err.headers.get("Content-Type", "")
+        assert "text/html" in ct, f"Expected text/html Content-Type for 500, got {ct!r}"
+    print("  PASS: 37 HTML pages -> 200 OK, missing route -> 404 (text/html), /status-500 -> 500 (text/html)")
 
 
 def check_full_cli_crawl(binary: str, port: int, work_dir: str, strict_http_errors: bool) -> None:
@@ -184,6 +194,39 @@ def check_duplicate_detection(binary: str, port: int, work_dir: str) -> None:
     ]
     assert len(saved_files) == 1, f"Expected 1 saved file for shared.html, got {saved_files}"
     print("  PASS: shared.html scheduled, fetched, and persisted exactly once")
+
+
+def check_strict_http_500(binary: str, port: int, work_dir: str) -> None:
+    print("[3b/4] Verifying strict HTTP 500 handling (/status-500)...")
+    pages_dir = os.path.join(work_dir, "http500_pages")
+    cp_dir = os.path.join(work_dir, "http500_cp")
+    os.makedirs(pages_dir, exist_ok=True)
+    os.makedirs(cp_dir, exist_ok=True)
+
+    cmd = [
+        binary,
+        "-url", f"http://127.0.0.1:{port}/status-500",
+        "-max-pages", "1",
+        "-allow-local",
+        "-dir", pages_dir,
+        "-checkpoint-dir", cp_dir,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, f"HTTP 500 crawl failed ({res.returncode}):\n{res.stdout}\n{res.stderr}"
+
+    cp_path = os.path.join(cp_dir, "checkpoint.json")
+    assert os.path.isfile(cp_path), "checkpoint.json was not created for /status-500"
+    with open(cp_path, "r", encoding="utf-8") as f:
+        cp = json.load(f)
+
+    urls = cp.get("urls", [])
+    assert len(urls) == 1, f"Expected 1 URL record for /status-500, got {len(urls)}"
+    assert urls[0].get("status") == "failed", f"Expected status='failed', got {urls[0].get('status')!r}"
+    assert urls[0].get("status_code") == 500, f"Expected status_code=500, got {urls[0].get('status_code')!r}"
+
+    saved_html = glob.glob(os.path.join(pages_dir, "**", "*.html"), recursive=True)
+    assert len(saved_html) == 0, f"Expected 0 saved .html files for /status-500, found {saved_html}"
+    print("  PASS: /status-500 marked failed (status_code=500) with 0 saved HTML files")
 
 
 def check_server_pause_resume(binary: str, root_dir: str, work_dir: str) -> None:
@@ -287,6 +330,8 @@ def main() -> int:
             check_mock_site_health(root_dir, port)
             check_full_cli_crawl(binary_path, port, work_dir, args.strict_http_errors)
             check_duplicate_detection(binary_path, port, work_dir)
+            if args.strict_http_errors:
+                check_strict_http_500(binary_path, port, work_dir)
         finally:
             stop_process(mock_proc)
 

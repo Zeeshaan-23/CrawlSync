@@ -235,21 +235,25 @@ func ValidateForRecovery(cp *Checkpoint, opts RecoveryValidationOptions) error {
 }
 
 func isDisallowedHostname(host string) bool {
-	h := strings.ToLower(host)
-	if h == "localhost" || strings.HasSuffix(h, ".local") {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".local") {
 		return true
 	}
+
+	// Parse portless IP literals (including bracketed or bare IPv6) before SplitHostPort
+	if ip := net.ParseIP(strings.Trim(h, "[]")); ip != nil {
+		return isDisallowedIP(ip)
+	}
+
 	if strings.Contains(h, ":") {
 		var err error
 		h, _, err = net.SplitHostPort(h)
 		if err != nil {
 			return true
 		}
-	}
-
-	ip := net.ParseIP(h)
-	if ip != nil {
-		return isDisallowedIP(ip)
+		if ip := net.ParseIP(strings.Trim(h, "[]")); ip != nil {
+			return isDisallowedIP(ip)
+		}
 	}
 
 	// Resolve hostname to inspect underlying IPs
