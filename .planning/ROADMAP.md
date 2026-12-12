@@ -1,0 +1,85 @@
+# Roadmap: CrawlSync
+
+## Overview
+
+CrawlSync transitions from a race-free single-node OS prototype into a production-polite single-node crawler and then a horizontally scalable distributed system. The roadmap first hardens HTTP status classification and SSRF boundaries in `Fetcher` and checkpoint recovery (Phase 1), adds RFC 9309 `robots.txt` compliance (Phase 2), and introduces a non-blocking `HostFrontier` with per-domain rate limiting and checkpointed retry/backoff (Phase 3). With single-node politeness verified under `-race`, CrawlSync extracts clean storage and scheduling interfaces with sharded page storage (Phase 4) before scaling out to a host-partitioned Coordinator and stateless Worker architecture (Phase 5).
+
+## Phases
+
+**Phase Numbering:**
+- Integer phases (1, 2, 3): Planned milestone work
+- Decimal phases (2.1, 2.2): Urgent insertions (marked with INSERTED)
+
+Decimal phases appear between their surrounding integers in numeric order.
+
+- [ ] **Phase 1: Fetcher Correctness & SSRF Hardening** - Classify HTTP status codes accurately and close proxy, redirect, and IPv6 recovery SSRF gaps
+- [ ] **Phase 2: RFC 9309 robots.txt Compliance** - Fetch, cache, and enforce per-host `robots.txt` Allow/Disallow rules and `Crawl-delay` directives
+- [ ] **Phase 3: Per-Domain Rate Limiting & Retry/Backoff Scheduler** - Replace flat job queues with a non-blocking `HostFrontier` for per-domain pacing and checkpointed retries
+- [ ] **Phase 4: Distributed Interfaces & Storage Decoupling** - Extract `Frontier`, `URLStore`, and `SessionStore` interfaces and shard downloaded HTML storage by hash prefix
+- [ ] **Phase 5: Distributed Crawling Architecture** - Scale out to a host-partitioned Coordinator and stateless Worker topology with leases and cluster observability
+
+## Phase Details
+
+### Phase 1: Fetcher Correctness & SSRF Hardening
+**Goal**: `Fetcher` accurately distinguishes successful responses from permanent and retryable HTTP errors, and all fetch, redirect, and checkpoint recovery paths enforce SSRF protections.
+**Depends on**: Nothing (first phase)
+**Requirements**: FETCH-01, FETCH-02, FETCH-03
+**Success Criteria** (what must be TRUE):
+  1. Crawling URLs that return HTTP 4xx or 5xx HTML error pages never saves those pages as crawled content or marks their URLs as `completed`, and distinguishes permanent `4xx` failures from retryable `429`/`5xx` statuses.
+  2. When `AllowLocal` is false, `Fetcher` ignores environment HTTP proxy settings (`Proxy: nil`) and rejects redirects whose resolved target hostname points to a disallowed or private IP before following them.
+  3. Checkpoint recovery (`isDisallowedHostname` in `internal/state/recovery.go`) accurately detects and rejects portless IPv6 loopback and private literals without failing on `net.SplitHostPort`.
+**Plans**: TBD
+
+### Phase 2: RFC 9309 robots.txt Compliance
+**Goal**: Crawler respects site-owner `robots.txt` rules and `Crawl-delay` directives per host without stampeding origin servers or bypassing SSRF controls.
+**Depends on**: Phase 1
+**Requirements**: POLITE-01, POLITE-02
+**Success Criteria** (what must be TRUE):
+  1. Concurrent workers targeting the same host coalesce `/robots.txt` requests via `singleflight`, reusing `Fetcher`'s SSRF-safe transport, 500 KiB body cap, and 24-hour bounded LRU cache.
+  2. Crawler enforces `Allow`/`Disallow` path matching per RFC 9309, treating `4xx` `/robots.txt` responses as allow-all and `5xx`/timeouts as fail-closed temporary disallow.
+  3. Crawler extracts and caps `Crawl-delay` directives per host and surfaces `robots.txt`-blocked URLs in crawl stats and results.
+**Plans**: TBD
+
+### Phase 3: Per-Domain Rate Limiting & Retry/Backoff Scheduler
+**Goal**: Concurrent workers pace requests per domain without blocking unrelated hosts or `Pause()`/`Stop()` controls, and transient failures retry reliably across runs and checkpoints.
+**Depends on**: Phase 2
+**Requirements**: SCHED-01, SCHED-02, SCHED-03
+**Success Criteria** (what must be TRUE):
+  1. `Controller.Run` dispatches only ready hosts from a single-owner `HostFrontier` (per-host queues, cooldown min-heap, and `politenessTimer`) so slow or cooling-down domains never block unrelated domains or `Pause()`/`Stop()` responsiveness.
+  2. Per-domain token-bucket rate limiting (`golang.org/x/time/rate`) ensures `1–20` concurrent workers never exceed a host's configured or `Crawl-delay`-derived request rate.
+  3. Transient errors (`429`, `502`, `503`, `504`, network timeouts) are rescheduled with `Retry-After` honoring and capped full-jitter exponential backoff, with `RetryCount` and `NextRetryAt` persisted across checkpoint and recovery.
+**Plans**: TBD
+
+### Phase 4: Distributed Interfaces & Storage Decoupling
+**Goal**: Single-node scheduling, URL deduplication, session state, and page storage are decoupled behind clean Go interfaces and scalable disk sharding with full race-free parity.
+**Depends on**: Phase 3
+**Requirements**: PREP-01, PREP-02
+**Success Criteria** (what must be TRUE):
+  1. `Controller`, `WorkerPool`, and `Fetcher` interact with scheduling, URL deduplication, and session state through `Frontier`, `URLStore`, and `SessionStore` interfaces while existing single-node behavior passes `go test -count=1 -race ./...`.
+  2. Downloaded HTML files under `data/pages/` are stored in hash-prefix-sharded subdirectories rather than a single flat directory, avoiding filesystem directory-entry bottlenecks at scale.
+**Plans**: TBD
+
+### Phase 5: Distributed Crawling Architecture
+**Goal**: CrawlSync scales horizontally across a Coordinator and stateless Worker nodes with host-partitioned politeness, durable task leases, and cluster observability in the dashboard.
+**Depends on**: Phase 4
+**Requirements**: DIST-01
+**Success Criteria** (what must be TRUE):
+  1. Crawler supports distributed execution with a host-partitioned frontier so each domain is paced by a single owner and concurrent worker nodes do not multiply per-domain request rates.
+  2. Stateless Worker nodes claim leased crawl tasks (`ACK`/`NACK`) with heartbeats so crashed or disconnected workers have their in-flight URLs safely reclaimed and rescheduled.
+  3. Shared or partitioned `RobotsCache` and atomic push-time URL deduplication prevent duplicate crawls and `/robots.txt` stampedes across worker nodes.
+  4. The monitoring dashboard displays cluster-wide crawl progress, active worker nodes/heartbeats, and per-domain politeness and retry state.
+**Plans**: TBD
+**UI hint**: yes
+
+## Progress
+
+**Execution Order:**
+Phases execute in numeric order: 1 → 2 → 3 → 4 → 5
+
+| Phase | Plans Complete | Status | Completed |
+|-------|----------------|--------|-----------|
+| 1. Fetcher Correctness & SSRF Hardening | 0/TBD | Not started | - |
+| 2. RFC 9309 robots.txt Compliance | 0/TBD | Not started | - |
+| 3. Per-Domain Rate Limiting & Retry/Backoff Scheduler | 0/TBD | Not started | - |
+| 4. Distributed Interfaces & Storage Decoupling | 0/TBD | Not started | - |
+| 5. Distributed Crawling Architecture | 0/TBD | Not started | - |
