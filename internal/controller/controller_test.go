@@ -599,12 +599,18 @@ func TestController_ShutdownResultDraining(t *testing.T) {
 		t.Fatal("timed out waiting for /slow to start")
 	}
 
-	// Wait until /fast has completed its network download and disk save
+	// Wait until /fast has completed its network download and final .html disk save (ignoring .tmp staging files)
 	fastFileSaved := false
 	for i := 0; i < 100; i++ {
 		entries, _ := os.ReadDir(cfg.StorageDir)
-		// StorageDir contains root (/) and /fast once /fast is saved to disk
-		if len(entries) >= 2 {
+		htmlCount := 0
+		for _, e := range entries {
+			if !e.IsDir() && filepath.Ext(e.Name()) == ".html" {
+				htmlCount++
+			}
+		}
+		// StorageDir contains root (/) and /fast once /fast is atomically committed
+		if htmlCount >= 2 {
 			fastFileSaved = true
 			break
 		}
@@ -613,6 +619,8 @@ func TestController_ShutdownResultDraining(t *testing.T) {
 	if !fastFileSaved {
 		t.Fatal("timed out waiting for /fast to be saved to disk")
 	}
+	// Allow worker to finish ExtractLinks and push CrawlResult into buffered resultsChan before cancel()
+	time.Sleep(25 * time.Millisecond)
 
 	// Trigger cancellation while /fast result is buffered/processed and /slow is downloading
 	cancel()
