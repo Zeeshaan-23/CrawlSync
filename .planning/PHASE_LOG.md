@@ -53,6 +53,18 @@
    - **Verification (`01-VERIFICATION.md`):**
      - `gsd-verifier`: **PASS** (7/7 must-haves verified).
      - `scripts/ci.ps1`: **PASS** (`go vet ./...`, `go test -count=1 -race ./...` across all 6 tested packages, and all 5 E2E checks).
+   - **Committed & Pushed:** `56254fb` on `main`; GitHub Actions run `48966510531` passed.
+
+7. **Phase 2 Discussion (`/gsd-discuss-phase 2`)**
+   - Locked Phase 2 decisions in `.planning/phases/02-rfc-9309-robots-txt-compliance/02-CONTEXT.md` (with downstream Phase 6 Markdown+Images ZIP web app goal recorded in `PROJECT.md`):
+     - Blocked URLs marked `StatusFailed` with `"robots.txt disallowed"` prefix + `RobotsBlocked` counter.
+     - `RespectRobots` defaults to `true`, with optional `-ignore-robots` / `respect_robots` override.
+     - `Crawl-delay` capped at `30s`; `/robots.txt` + `/robots-blocked.html` added to `testsite/server.py` and `scripts/run_e2e_mock.py`.
+
+8. **Pre-Phase 2 Ponytail Audit & Two-Pass Cleanup (`641b7db`, `9059381`, `e9211d5`)**
+   - **Pass 1 (`641b7db` — Bugs #1–#5):** Fixed `NewWorkerPool` empty `storageDir` write race, removed leaked `sessionCancel` context, staged `checkpoint.prev.json` before rotation with unit test (`TestCommitFile_RotationFailurePreservesBackup`), used `absSaved` in `urlmanager.Restore` with unit test (`TestRestore_BackslashSavedPath`), and fixed dashboard host/domain/optional-API-base/path-truncation UI bugs (adding `same_domain` to `CrawlStatusResponseDTO`).
+   - **Pass 2 (`9059381` — Refactors #6–#12):** Unified `WriteAtomic`/`CommitFileWithBackup` in `internal/state`, shared `urlmanager.ValidateSavedPath`, trimmed `isDisallowedIP`, deleted 6 verified zero-caller methods, merged `Pause`/`Resume` via `transitionControl`, consolidated lifecycle handlers and `web/js/app.js` bindings, and removed internal `json:` tags from `StartCrawlRequest`.
+   - **Verification & Step 1 Follow-up (`e9211d5`):** Added `TestService_StopMidCrawl` (`internal/server/service_test.go`) and `tmp->target` double-rollback assertion in `TestCommitFile_RotationFailurePreservesBackup`. Passed `scripts/ci.ps1` and GitHub Actions run `49125589435` (`ubuntu-latest`, `25s`).
 
 ---
 

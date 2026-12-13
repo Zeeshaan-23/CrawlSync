@@ -39,6 +39,7 @@ Correct, race-free, crash-recoverable URL scheduling and crawling—first as a p
   - `Fetcher.Fetch` currently marks HTTP 4xx/5xx responses with HTML bodies as `completed` instead of failing/retrying.
   - Known edge-case bugs/tech debt exist around IPv6 recovery SSRF parsing, `MaxDepth == 0`, `<base href>`, `www.` mismatch, `O(N)` `GetStats()`, and single-session `CrawlerService` state.
 - **Distributed Endeavour:** User wants to complete the single-node politeness & resilience implementation properly first, then research and design the distributed crawling architecture.
+- **Downstream Phase 6 Target:** Any-Site $\to$ Markdown + Images ZIP export web app (SQLite/PostgreSQL metadata + local disk or S3/R2 blob storage), so Phases 2–5 should preserve path-agnostic politeness, clean `SessionStore`/`URLStore` seams, and safe-by-default crawling.
 
 ## Constraints
 
