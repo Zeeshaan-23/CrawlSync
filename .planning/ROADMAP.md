@@ -42,7 +42,23 @@ Plans:
   1. Concurrent workers targeting the same host coalesce `/robots.txt` requests via `singleflight`, reusing `Fetcher`'s SSRF-safe transport, 500 KiB body cap, and 24-hour bounded LRU cache.
   2. Crawler enforces `Allow`/`Disallow` path matching per RFC 9309, treating `4xx` `/robots.txt` responses as allow-all and `5xx`/timeouts as fail-closed temporary disallow.
   3. Crawler extracts and caps `Crawl-delay` directives per host and surfaces `robots.txt`-blocked URLs in crawl stats and results.
-**Plans**: 2/2 plans complete (01-01, 01-02) — Verified PASS (2026-12-12)
+**Plans**: 5 plans
+
+Plans:
+**Wave 1**
+- [ ] 02-01-PLAN.md — Go dependencies, Fetcher SSRF transport/redirect sharing, and RFC 9309 `RobotsCache` (`POLITE-01`, `POLITE-02`)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 02-02-PLAN.md — `URLManager.Stats.RobotsBlocked` accounting and v1-compatible `CheckpointConfig.RespectRobots` (`POLITE-02`)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 02-03-PLAN.md — `WorkerPool` pre-fetch `RobotsCache.Check` enforcement, `CrawlDelay` propagation, and `Controller` lifecycle/checkpoint wiring (`POLITE-01`, `POLITE-02`)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 02-04-PLAN.md — Server DTOs (`respect_robots`, `robots_blocked`), `CrawlerService` resolution/resume persistence, and HTTP API tests (`POLITE-02`)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 02-05-PLAN.md — CLI `-ignore-robots` flag, mock-site `/robots.txt` + `/robots-blocked.html` routes, and E2E CI verification (`POLITE-01`, `POLITE-02`)
 
 ### Phase 3: Per-Domain Rate Limiting & Retry/Backoff Scheduler
 **Goal**: Concurrent workers pace requests per domain without blocking unrelated hosts or `Pause()`/`Stop()` controls, and transient failures retry reliably across runs and checkpoints.

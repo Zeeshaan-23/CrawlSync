@@ -66,11 +66,25 @@
    - **Pass 2 (`9059381` — Refactors #6–#12):** Unified `WriteAtomic`/`CommitFileWithBackup` in `internal/state`, shared `urlmanager.ValidateSavedPath`, trimmed `isDisallowedIP`, deleted 6 verified zero-caller methods, merged `Pause`/`Resume` via `transitionControl`, consolidated lifecycle handlers and `web/js/app.js` bindings, and removed internal `json:` tags from `StartCrawlRequest`.
    - **Verification & Step 1 Follow-up (`e9211d5`):** Added `TestService_StopMidCrawl` (`internal/server/service_test.go`) and `tmp->target` double-rollback assertion in `TestCommitFile_RotationFailurePreservesBackup`. Passed `scripts/ci.ps1` and GitHub Actions run `49125589435` (`ubuntu-latest`, `25s`).
 
+9. **Standalone `MaxDepth` Feature (`c90faf6`)**
+   - Changed `Controller.scheduleDiscoveredLinks` to check `MaxDepth >= 0` so `0` crawls only the seed URL while `-1` disables depth limits and `<= -2` is rejected cleanly.
+   - Switched `StartCrawlRequest.MaxDepth` to `*int` so omitted depth still defaults to `2` (fresh) or preserves checkpoint depth (`0`/`-1` on resume), removed `omitempty` on status `max_depth` JSON so `0` serializes explicitly, added CLI `-max-depth` validation, and added an **Unlimited depth** checkbox to the dashboard modal.
+   - Added deterministic unit and HTTP handler tests across `controller`, `state`, and `server`; verified with `scripts/ci.ps1`.
+
+10. **Phase 2 Planning (`/gsd-plan-phase 2`)**
+    - Researched RFC 9309 + `singleflight` + bounded LRU integration in `.planning/phases/02-rfc-9309-robots-txt-compliance/02-RESEARCH.md`.
+    - Mapped 19 files to existing codebase patterns in `02-PATTERNS.md` and generated `02-VALIDATION.md` plus executable plans (`02-01` through `02-05`).
+    - Verified via `gsd-plan-checker` (PASS: `0` blockers, `0` warnings, `0` info) and post-planning coverage gates (`6/6` requirements/decisions covered).
+
+11. **Dashboard Unslop & README Update**
+    - Redesigned `web/` (`assets/logo.svg`, `index.html`, `css/styles.css`, `js/components.js`, `js/dashboard.js`, `js/app.js`) around a matte graphite palette, warm amber signal accent, uniform 1.5-stroke SVG icons, calm sentence-case copy, tabular numbers, asymmetric monitoring proportions, and grounded bottom controls.
+    - Updated `README.md` with Phase 1 hardening, `MaxDepth` semantics (`0` / `-1`), CI/E2E suite details, accurate codebase inventory, and a high-level Development Plan & Future Scope overview.
+
 ---
 
 ## Upcoming Phases
-- **Phase 1:** Fetcher Correctness & SSRF Hardening (`FETCH-01`, `FETCH-02`, `FETCH-03`) — *Next*
-- **Phase 2:** RFC 9309 `robots.txt` Compliance (`POLITE-01`, `POLITE-02`)
+- **Phase 1:** Fetcher Correctness & SSRF Hardening (`FETCH-01`, `FETCH-02`, `FETCH-03`) — *Complete (`56254fb`)*
+- **Phase 2:** RFC 9309 `robots.txt` Compliance (`POLITE-01`, `POLITE-02`) — *Planned (ready to execute)*
 - **Phase 3:** Per-Domain Rate Limiting & Retry/Backoff Scheduler (`SCHED-01`, `SCHED-02`, `SCHED-03`)
 - **Phase 4:** Distributed Interfaces & Storage Decoupling (`PREP-01`, `PREP-02`)
 - **Phase 5:** Distributed Crawling Architecture (`DIST-01`)

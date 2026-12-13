@@ -112,10 +112,14 @@ pnpm-debug.log*
 # ==========================================
 # Local Teaching / Learning Workspace (/teach)
 # ==========================================
-MISSION.md
-RESOURCES.md
-NOTES.md
-lessons/
-reference/
-learning-records/
-assets/
+/MISSION.md
+/RESOURCES.md
+/NOTES.md
+/lessons/
+/reference/
+/learning-records/
+/assets/
+
+# GSD ephemeral research/runtime caches
+.planning/research/.cache/
+.planning/state.json
