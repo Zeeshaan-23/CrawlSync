@@ -139,12 +139,12 @@ class DashboardController {
         datasets: [{
           data: [0, 0, 0, 0],
           backgroundColor: [
-            '#10b981', // Emerald (Completed)
-            '#6366f1', // Indigo (In Progress)
-            '#f59e0b', // Amber (Pending)
-            '#f43f5e'  // Rose (Failed)
+            '#4cc38a', // Completed
+            '#6e9df5', // In Progress
+            '#e5a02c', // Pending
+            '#e5484d'  // Failed
           ],
-          borderColor: '#14171f',
+          borderColor: '#19191b',
           borderWidth: 2,
           hoverOffset: 4
         }]
@@ -158,18 +158,18 @@ class DashboardController {
             labels: {
               boxWidth: 12,
               padding: 16,
-              color: '#94a3b8',
+              color: '#a1a1a6',
               font: {
                 family: 'Inter, system-ui, sans-serif',
-                size: 11
+                size: 12
               }
             }
           },
           tooltip: {
-            backgroundColor: '#1b202c',
-            titleColor: '#f1f5f9',
-            bodyColor: '#cbd5e1',
-            borderColor: '#242b3b',
+            backgroundColor: '#232325',
+            titleColor: '#ededed',
+            bodyColor: '#a1a1a6',
+            borderColor: 'rgba(237, 237, 237, 0.14)',
             borderWidth: 1,
             padding: 10,
             boxPadding: 4
@@ -357,7 +357,7 @@ class DashboardController {
 
     if (this.dom.headerSessionID) {
       const sid = status.session_id;
-      this.dom.headerSessionID.textContent = sid ? Components.truncate(sid, 28) : 'No Active Session';
+      this.dom.headerSessionID.textContent = sid ? Components.truncate(sid, 28) : 'No active session';
       this.dom.headerSessionID.title = sid || '';
     }
 
@@ -500,10 +500,10 @@ class DashboardController {
         ? (status.max_depth === -1 ? 'Unlimited' : String(status.max_depth))
         : '--';
     }
-    if (this.dom.sessionWorkers) this.dom.sessionWorkers.textContent = status.worker_count ? `${status.worker_count} Goroutines` : '--';
+    if (this.dom.sessionWorkers) this.dom.sessionWorkers.textContent = status.worker_count ? `${status.worker_count} goroutines` : '--';
     if (this.dom.sessionDomainPolicy) {
       this.dom.sessionDomainPolicy.textContent = status.session_id
-        ? (status.same_domain === false ? 'Cross-Domain Allowed' : 'Same Domain Only')
+        ? (status.same_domain === false ? 'Cross-domain allowed' : 'Same domain only')
         : '--';
     }
   }
@@ -526,15 +526,15 @@ class DashboardController {
         stats.failed
       ];
       this.state.chartInstance.data.datasets[0].backgroundColor = [
-        '#10b981',
-        '#6366f1',
-        '#f59e0b',
-        '#f43f5e'
+        '#4cc38a',
+        '#6e9df5',
+        '#e5a02c',
+        '#e5484d'
       ];
     } else {
       // Empty placeholder doughnut
       this.state.chartInstance.data.datasets[0].data = [1];
-      this.state.chartInstance.data.datasets[0].backgroundColor = ['#242b3b'];
+      this.state.chartInstance.data.datasets[0].backgroundColor = ['#232325'];
     }
 
     this.state.chartInstance.update('none'); // Update without jarring re-animations
@@ -550,13 +550,19 @@ class DashboardController {
     const workers = this.state.workers || [];
 
     if (this.dom.workerCountBadge) {
-      this.dom.workerCountBadge.textContent = `${workers.length} Workers`;
+      this.dom.workerCountBadge.textContent = `${workers.length} ${workers.length === 1 ? 'worker' : 'workers'}`;
     }
 
     if (workers.length === 0) {
       this.dom.workerGrid.innerHTML = `
         <div class="worker-grid-empty">
-          <div class="empty-icon">&#9881;</div>
+          <div class="empty-icon" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="4" width="16" height="16" rx="2"></rect>
+              <rect x="9" y="9" width="6" height="6"></rect>
+              <path d="M9 2v2M15 2v2M9 20v2M15 20v2M20 9h2M20 14h2M2 9h2M2 14h2"></path>
+            </svg>
+          </div>
           <div class="empty-text">No active worker pool. Start a crawl session to spawn worker goroutines.</div>
         </div>
       `;
@@ -583,7 +589,7 @@ class DashboardController {
       this.dom.urlTableBody.innerHTML = `
         <tr>
           <td colspan="8" class="table-empty-cell">
-            ${Components.renderEmptyState('No Discovered URLs', 'No URLs match the current filter or no crawl session is active.')}
+            ${Components.renderEmptyState('No discovered URLs', 'No URLs match the current filter or no crawl session is active.')}
           </td>
         </tr>
       `;

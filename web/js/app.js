@@ -189,7 +189,7 @@ document.addEventListener('DOMContentLoaded', () => {
     (res) => ({ msg: res.message || 'Crawl session stopped', type: 'info' }), 'Failed to stop crawl',
     'Are you sure you want to stop the current crawl session? Active workers will drain and a final shutdown checkpoint will be committed.');
   bindControlAction(dashboard.dom.btnCheckpoint, () => api.createCheckpoint(),
-    (res) => ({ msg: `Manual checkpoint #${res.sequence} committed to disk successfully!`, type: 'success' }), 'Failed to create checkpoint');
+    (res) => ({ msg: `Checkpoint #${res.sequence} saved to disk`, type: 'success' }), 'Failed to create checkpoint');
 
   // Manual Refresh Button
   if (dashboard.dom.btnRefresh) {
@@ -274,20 +274,20 @@ document.addEventListener('DOMContentLoaded', () => {
       const submitBtn = document.getElementById('btn-submit-start-crawl');
       if (submitBtn) {
         submitBtn.disabled = true;
-        submitBtn.textContent = 'Initiating session...';
+        submitBtn.textContent = 'Starting session';
       }
 
       try {
         const res = await api.startCrawl(payload);
         closeStartModal();
-        Components.showToast(`Crawl session ${res.session_id} accepted!`, 'success');
+        Components.showToast(`Crawl session ${res.session_id} started`, 'success');
         await dashboard.refreshAll();
       } catch (err) {
         Components.showToast(err.message || 'Failed to start crawl session', 'error');
       } finally {
         if (submitBtn) {
           submitBtn.disabled = false;
-          submitBtn.textContent = 'Start Crawl Session';
+          submitBtn.textContent = 'Start session';
         }
       }
     });
@@ -322,7 +322,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (btnTestConn && inputApiBase && testConnResult) {
     btnTestConn.addEventListener('click', async () => {
       btnTestConn.disabled = true;
-      testConnResult.textContent = 'Testing connection...';
+      testConnResult.textContent = 'Testing connection';
       testConnResult.className = 'test-result-pending';
 
       const tempBase = inputApiBase.value.trim();
@@ -332,7 +332,7 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         const ok = await api.testConnection();
         if (ok) {
-          testConnResult.textContent = 'Connection successful! (200 OK)';
+          testConnResult.textContent = 'Connection verified (200 OK)';
           testConnResult.className = 'test-result-success';
         } else {
           testConnResult.textContent = 'Server reachable, but returned non-OK status';

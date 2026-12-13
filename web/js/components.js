@@ -89,38 +89,38 @@ const Components = {
   renderStateBadge(state = 'IDLE', isPaused = false) {
     const norm = (state || 'IDLE').toUpperCase();
     let badgeClass = 'badge-idle';
-    let label = norm;
+    let label = 'Idle';
 
     switch (norm) {
       case 'RUNNING':
         badgeClass = isPaused ? 'badge-paused' : 'badge-running';
-        label = isPaused ? 'PAUSED' : 'RUNNING';
+        label = isPaused ? 'Paused' : 'Running';
         break;
       case 'PAUSED':
         badgeClass = 'badge-paused';
-        label = 'PAUSED';
+        label = 'Paused';
         break;
       case 'STOPPING':
         badgeClass = 'badge-stopping';
-        label = 'STOPPING';
+        label = 'Stopping';
         break;
       case 'STOPPED':
         badgeClass = 'badge-stopped';
-        label = 'STOPPED';
+        label = 'Stopped';
         break;
       case 'COMPLETED':
         badgeClass = 'badge-completed';
-        label = 'COMPLETED';
+        label = 'Completed';
         break;
       case 'IDLE':
       default:
         badgeClass = 'badge-idle';
-        label = 'IDLE';
+        label = 'Idle';
         break;
     }
 
     return `
-      <span class="state-badge ${badgeClass}" title="Crawler Lifecycle State: ${label}">
+      <span class="state-badge ${badgeClass}" title="Crawler state: ${label}">
         <span class="badge-dot"></span>
         <span class="badge-text">${label}</span>
       </span>
@@ -187,7 +187,7 @@ const Components = {
   renderWorkerCard(worker) {
     const isDownloading = (worker.state === 'DOWNLOADING');
     const stateBadgeClass = isDownloading ? 'worker-state-active' : 'worker-state-idle';
-    const stateText = isDownloading ? 'DOWNLOADING' : 'IDLE';
+    const stateText = isDownloading ? 'Downloading' : 'Idle';
     const currentURL = worker.current_url || '';
     const updatedTime = this.formatTime(worker.updated_at);
 
@@ -195,7 +195,6 @@ const Components = {
       <div class="worker-card ${isDownloading ? 'worker-active' : 'worker-idle'}" id="worker-card-${worker.id}">
         <div class="worker-card-header">
           <div class="worker-id">
-            <span class="worker-icon">&#9881;</span>
             <span>Worker #${worker.id}</span>
           </div>
           <span class="worker-status-pill ${stateBadgeClass}">
@@ -204,13 +203,13 @@ const Components = {
           </span>
         </div>
         <div class="worker-card-body">
-          <div class="worker-url-label">Current Task:</div>
+          <div class="worker-url-label">Current target</div>
           <div class="worker-url ${!currentURL ? 'worker-url-empty' : ''}" title="${this.escapeHTML(currentURL)}">
-            ${currentURL ? this.escapeHTML(this.truncate(currentURL, 50)) : 'Idle & waiting for job...'}
+            ${currentURL ? this.escapeHTML(this.truncate(currentURL, 50)) : 'Waiting for assignment'}
           </div>
         </div>
         <div class="worker-card-footer">
-          <span class="worker-updated">Updated: ${updatedTime}</span>
+          <span class="worker-updated">Updated ${updatedTime}</span>
         </div>
       </div>
     `;
@@ -260,7 +259,12 @@ const Components = {
   renderEmptyState(title, message, actionBtn = '') {
     return `
       <div class="empty-state">
-        <div class="empty-state-icon">&#128269;</div>
+        <div class="empty-state-icon" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+        </div>
         <h4 class="empty-state-title">${this.escapeHTML(title)}</h4>
         <p class="empty-state-desc">${this.escapeHTML(message)}</p>
         ${actionBtn ? `<div class="empty-state-action">${actionBtn}</div>` : ''}
@@ -287,14 +291,14 @@ const Components = {
     toast.className = `toast toast-${type} toast-enter`;
 
     const iconMap = {
-      success: '&#10003;',
-      error: '&#10007;',
-      warning: '&#9888;',
-      info: '&#8505;'
+      success: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>',
+      error: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>',
+      warning: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>',
+      info: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>'
     };
 
     toast.innerHTML = `
-      <span class="toast-icon">${iconMap[type] || '&#8505;'}</span>
+      <span class="toast-icon" aria-hidden="true">${iconMap[type] || iconMap.info}</span>
       <span class="toast-msg">${this.escapeHTML(message)}</span>
       <button class="toast-close" aria-label="Close">&times;</button>
     `;
