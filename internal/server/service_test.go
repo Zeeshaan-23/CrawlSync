@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -726,4 +727,62 @@ func TestService_GracefulShutdown(t *testing.T) {
 	if s.GetStatus().State != StateStopped {
 		t.Errorf("expected StateStopped after shutdown, got %s", s.GetStatus().State)
 	}
+}
+
+// 18. Deterministic mid-crawl Stop cancels active worker and prevents goroutine leaks
+func TestService_StopMidCrawl(t *testing.T) {
+	slowStarted := make(chan struct{}, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case slowStarted <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	defer ts.Close()
+
+	tempDir, err := os.MkdirTemp("", "crawlsync_svc_stop_mid_*")
+	if err != nil {
+		t.Fatalf("failed creating temp dir: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	s := NewCrawlerService(ServiceOptions{
+		DefaultStorageDir:    filepath.Join(tempDir, "pages"),
+		DefaultCheckpointDir: filepath.Join(tempDir, "checkpoints"),
+		AllowLocal:           true,
+	})
+
+	baselineGoroutines := runtime.NumGoroutine()
+
+	if _, err := s.StartCrawl(StartCrawlRequest{
+		URL:      ts.URL + "/",
+		Workers:  2,
+		MaxPages: 10,
+	}); err != nil {
+		t.Fatalf("StartCrawl failed: %v", err)
+	}
+
+	select {
+	case <-slowStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for crawl worker to reach server")
+	}
+
+	if err := s.StopCrawl(); err != nil {
+		t.Fatalf("StopCrawl failed: %v", err)
+	}
+
+	if st := s.GetStatus().State; st != StateStopped {
+		t.Fatalf("expected StateStopped after mid-crawl StopCrawl, got %s", st)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= baselineGoroutines+2 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Errorf("goroutine count elevated after StopCrawl: baseline=%d, current=%d", baselineGoroutines, runtime.NumGoroutine())
 }

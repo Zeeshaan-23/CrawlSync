@@ -326,6 +326,23 @@ func TestCommitFile_RotationFailurePreservesBackup(t *testing.T) {
 	if string(gotTarget) != "current-valid" {
 		t.Fatalf("target content = %q, want %q", string(gotTarget), "current-valid")
 	}
+
+	// Also verify failure when moving tmpPath -> targetPath rolls back both files
+	failingCommitRename := func(oldPath, newPath string) error {
+		if oldPath == tmpPath && newPath == targetPath {
+			return simulatedErr
+		}
+		return os.Rename(oldPath, newPath)
+	}
+	if err := commitFileWithRename(tmpPath, targetPath, backupPath, failingCommitRename); err == nil {
+		t.Fatal("expected commit failure error, got nil")
+	}
+	if got, _ := os.ReadFile(backupPath); string(got) != "previous-backup" {
+		t.Fatalf("backup not rolled back on commit failure: got %q, want %q", string(got), "previous-backup")
+	}
+	if got, _ := os.ReadFile(targetPath); string(got) != "current-valid" {
+		t.Fatalf("target not rolled back on commit failure: got %q, want %q", string(got), "current-valid")
+	}
 }
 
 
