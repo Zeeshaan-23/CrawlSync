@@ -49,16 +49,18 @@ CrawlSync periodically creates **atomic checkpoints** on disk. When restarted wi
 
 - **Concurrent Downloading:** Multiple worker goroutines download webpages simultaneously without blocking one another.
 - **Worker Pool Management:** Bounded concurrency using a configurable pool of 1 to 20 workers, preventing memory and socket exhaustion.
+- **Configurable Link Depth Control:** Supports bounded traversal (`--max-depth N`), seed-only single-page fetches (`--max-depth 0`), and unlimited depth traversal (`--max-depth -1`), selectable from both CLI flags and the web modal.
 - **URL Discovery & State Tracking:** Tracks every URL through a strict state machine: `pending`, `in_progress`, `completed`, or `failed`.
 - **Atomic Duplicate Detection:** Canonical URL normalization (lowercasing, default port removal, fragment stripping, trailing-slash normalization) combined with thread-safe test-and-set to prevent redundant downloads and infinite spider traps.
 - **Streaming HTML Tokenization:** High-speed streaming HTML tokenization using `golang.org/x/net/html` to extract links without loading entire document object models into memory.
-- **Two-Phase Atomic Checkpointing:** Checkpoint snapshots are staged in temporary files, synced to physical storage via hardware `fsync`, backed up to `.prev.json`, and swapped via atomic `os.Rename`.
-- **Crash Recovery & Resume:** Restores past crawl sessions using `--resume`. Resets interrupted `in_progress` downloads to `pending` and preserves the completed set.
-- **Runtime Pause & Resume:** Pause the crawl to temporarily halt job dispatching while allowing in-flight downloads to finish cleanly. Resume dispatching at any time.
-- **Graceful Shutdown:** Traps `SIGINT` (Ctrl+C) and `SIGTERM`, allows in-flight workers to conclude, and commits a final shutdown checkpoint before exiting cleanly with code 0.
-- **Dark-Themed Web Dashboard:** Real-time web dashboard featuring live telemetry polling (1 Hz), progress visualization with Chart.js, per-worker activity monitoring, and server-side paginated URL Explorer.
-- **URL Explorer with Filtering & Pagination:** Browse discovered URLs by status (`all`, `completed`, `pending`, `failed`), depth, and sequence order with smooth multi-page pagination.
-- **SSRF Security Protection:** Dial-time IP inspection blocks requests to localhost, private RFC1918 subnets, and cloud metadata endpoints by default (with an explicit `--allow-local` flag for local testbeds).
+- **HTTP Status Classification:** Distinguishes `2xx` successes from permanent `4xx` failures and retryable `429`/`5xx` responses (tracking `Retryable` / `RetryAfter` metadata), never saving HTTP error HTML bodies as completed pages.
+- **Atomic Checkpointing & Backup Rollback:** Checkpoint snapshots are written to uniquely named temporary files, flushed to disk via `fsync`, staged cleanly with `checkpoint.prev.json` backup rotation (rolling back automatically if a rename fails), and swapped via atomic `os.Rename`.
+- **Crash Recovery & Resume:** Restores past crawl sessions using `--resume`. Resets interrupted `in_progress` downloads to `pending`, normalizes cross-OS saved paths, and preserves completed/configuration state (including `max-depth` `0` and `-1`).
+- **Runtime Pause & Resume:** Pause the crawl via nil-channel `select` gating to halt new job dispatch immediately while allowing in-flight downloads to finish cleanly. Resume dispatching at any time.
+- **Graceful Shutdown:** Traps `SIGINT` (Ctrl+C) and `SIGTERM`, allows in-flight workers to conclude, drains results, and commits a final shutdown checkpoint before exiting cleanly.
+- **Operational Web Dashboard:** Graphite-themed monitoring console (`--serve`) featuring adaptive telemetry polling, Chart.js outcome distribution, live worker goroutine status, paginated URL Explorer, and dynamic host/domain/depth configuration.
+- **URL Explorer with Filtering & Pagination:** Browse discovered URLs by status (`all`, `completed`, `pending`, `failed`), depth, and sequence order without UI lag.
+- **SSRF & Domain Boundary Defense:** Blocks requests to localhost, private RFC 1918/loopback subnets, and cloud metadata IPs by default (unless `--allow-local` is set), disables `HTTP_PROXY` env forwarding when local access is restricted, validates redirect target DNS IPs before following redirects, enforces `SameDomainOnly` across redirects, and handles portless IPv6 literals safely during recovery.
 
 ---
 
@@ -67,8 +69,8 @@ CrawlSync periodically creates **atomic checkpoints** on disk. When restarted wi
 ### The Crawling Lifecycle
 1. **Initiation:** The user supplies a starting seed URL (e.g., `http://127.0.0.1:9000/`) and configuration parameters (worker count, max pages, max depth).
 2. **Scheduling:** The starting URL is normalized and scheduled into the thread-safe `URLManager` with status `pending`.
-3. **Dispatch:** The centralized Controller pulls URLs from the pending queue and dispatches `Job` tasks into the buffered `jobsChan`.
-4. **Concurrent Fetch:** An idle worker goroutine receives the job, performs an HTTP GET request with a timeout deadline, enforces response size caps (5 MB), and rejects non-HTML content types.
+3. **Dispatch:** The centralized Controller pulls URLs from the internal pending queue and dispatches `Job` tasks over an unbuffered `jobsChan` rendezvous channel into the worker pool.
+4. **Concurrent Fetch:** An idle worker goroutine receives the job, performs an SSRF-checked HTTP GET request with a timeout deadline, rejects non-2xx HTTP status codes (`4xx`/`5xx`) and non-HTML content types, and enforces response size caps (5 MB).
 5. **Persistence Before Completion:** The worker writes the raw HTML to a temporary file on disk, invokes `f.Sync()`, and renames it to `data/pages/<slug>.html`. **Rule 1 Invariant:** A page is marked `completed` only *after* its HTML is safely on disk.
 6. **Link Parsing:** The worker parses hyperlinks from the HTML stream, converts relative paths to absolute URLs, filters out external domains (if same-domain is enabled), and bundles discovered URLs into a `CrawlResult`.
 7. **Results Aggregation:** The worker sends the `CrawlResult` over `resultsChan` back to the Controller. The Controller updates statistics and calls `TrySchedule()` on each newly discovered URL.
@@ -91,7 +93,7 @@ flowchart TD
 
     subgraph Core ["CrawlSync Core Engine"]
         CTRL["Crawler Controller (Event Loop)"]
-        JOBS["jobsChan (Buffered Job Queue)"]
+        JOBS["jobsChan (Unbuffered Rendezvous)"]
         RESULTS["resultsChan (Buffered Result Stream)"]
         MGR["URL Manager (sync.RWMutex Monitor)"]
         WP["Worker Pool (1..N Goroutines)"]
@@ -115,7 +117,7 @@ flowchart TD
     WP -->|Sends Result| RESULTS
     RESULTS --> CTRL
     CTRL -->|Snapshots State| STATE
-    STATE -->|Two-Phase Commit| DISK_CP
+    STATE -->|Atomic Swap| DISK_CP
     STATE -.->|Backup Rotation| DISK_PREV
 ```
 
@@ -129,15 +131,15 @@ CrawlSync uses Go's standard library almost exclusively, avoiding unnecessary de
 | :--- | :--- |
 | **Go (1.22+)** | Core systems programming language providing type safety, memory safety, and high-performance compilation. |
 | **Goroutines** | Lightweight user-space threads (starting at 2 KB stack) managed by Go's G-M-P runtime scheduler for high-concurrency downloads. |
-| **Buffered Channels** | Thread-safe FIFO communication pipelines (`jobsChan`, `resultsChan`) implementing Hoare's Communicating Sequential Processes (CSP). |
+| **Go Channels** | Thread-safe CSP communication pipelines (unbuffered `jobsChan` rendezvous + buffered `resultsChan`) inside `internal/controller/`. |
 | **`sync.Mutex` & `sync.RWMutex`** | Mutual exclusion primitives safeguarding critical sections in the URL Manager, Worker Pool, and Checkpoint Manager. |
 | **`sync.WaitGroup`** | Thread barrier synchronization ensuring all active worker goroutines drain cleanly before shutdown. |
 | **`net/http` & `net/url`** | Production-grade HTTP client with TCP connection pooling (Keep-Alive), request timeouts, and RFC 3986 URI normalization. |
 | **`golang.org/x/net/html`** | Streaming HTML tokenization parser used to extract `<a href>` links efficiently without memory-heavy DOM trees. |
 | **`encoding/json`** | Serialization engine for structured checkpoint persistence and REST API payloads. |
 | **`os` & `syscall`** | Low-level filesystem operations: `os.Rename` for atomic file replacement, `file.Sync()` for `fsync` disk durability, and OS signal trapping. |
-| **Python Standard Library** | Provides `http.server.ThreadingHTTPServer` powering the local 37-page delayed test website (`test_server.py`). |
-| **HTML5, CSS3, JavaScript** | Zero-framework, responsive web dashboard featuring glassmorphic controls, mobile off-canvas drawer, and accessibility shortcuts. |
+| **Python Standard Library** | Provides `http.server.ThreadingHTTPServer` powering the local 37-page delayed test website (`testsite/server.py`) and automated E2E harness (`scripts/run_e2e_mock.py`). |
+| **HTML5, CSS3, JavaScript** | Zero-framework, responsive graphite web dashboard with collapsible sidebar, docked action bar, mobile drawer, and keyboard shortcuts (`Ctrl+B`, `Escape`). |
 | **Chart.js (v4.4.1)** | Client-side visualization library rendering real-time crawl progress donut charts without build steps. |
 
 ---
@@ -155,9 +157,8 @@ crawlsync/
 │   │   ├── worker.go                # Worker pool management, HTML downloading, disk writing
 │   │   └── controller_test.go       # Concurrency, worker pool, and shutdown integration tests
 │   ├── fetcher/
-│   │   ├── fetcher.go               # HTTP client, timeout deadlines, size limits, SSRF protection
-│   │   ├── robots.go                # robots.txt parser and politeness checking
-│   │   └── fetcher_test.go          # Unit tests for fetcher and SSRF filters
+│   │   ├── fetcher.go               # HTTP client, status classification, redirect & SSRF protection, 5 MB cap
+│   │   └── fetcher_test.go          # Unit tests for HTTP status handling and SSRF/redirect filters
 │   ├── parser/
 │   │   ├── links.go                 # Streaming HTML tokenizer and relative URL resolution
 │   │   └── links_test.go            # HTML link extraction tests
@@ -165,39 +166,47 @@ crawlsync/
 │   │   ├── handlers.go              # REST API route handlers (/api/crawl/*, /api/workers)
 │   │   ├── handlers_url.go          # Paginated, filtered, and sorted URL queries (/api/urls)
 │   │   ├── models.go                # JSON request/response Data Transfer Objects (DTOs)
-│   │   └── service.go               # Bridge between HTTP API and Crawler Controller
+│   │   ├── service.go               # Thread-safe bridge between HTTP API and Crawler Controller
+│   │   └── *_test.go                # HTTP handler, lifecycle pause/stop, and recovery tests
 │   ├── state/
-│   │   ├── checkpoint.go            # Two-phase atomic checkpoint persistence and fsync
-│   │   ├── recovery.go              # Checkpoint loading, backup fallback, and queue reconstruction
-│   │   └── checkpoint_test.go       # Checkpoint and recovery unit tests
+│   │   ├── checkpoint.go            # Atomic temp-file write, fsync, backup rotation, and rollback
+│   │   ├── recovery.go              # Checkpoint loading, backup fallback, SSRF & depth validation
+│   │   └── *_test.go                # Checkpoint rollback and recovery validation unit tests
 │   └── urlmanager/
-│       ├── manager.go               # URL registry monitor, status tracking, TrySchedule
+│       ├── manager.go               # URL registry monitor, status tracking, TrySchedule, path checks
 │       ├── normalize.go             # Canonical URL normalization and trailing-slash rules
 │       └── query.go                 # In-memory sorting, filtering, and pagination logic
 ├── web/                             # Embedded Web Dashboard
-│   ├── index.html                   # Dashboard UI markup and component layout
-│   ├── css/styles.css               # Dark-theme styles, collapsible sidebar, floating control pill
+│   ├── index.html                   # Dashboard UI markup and start/settings modals
+│   ├── css/styles.css               # Matte graphite theme, asymmetric monitoring grid, docked control bar
 │   ├── js/
 │   │   ├── api.js                   # REST API client with same-origin resolution
-│   │   ├── app.js                   # UI event wiring, keyboard shortcuts (Ctrl+B), mobile drawer
-│   │   ├── components.js            # Reusable DOM rendering helpers
-│   │   └── dashboard.js             # Telemetry polling, Chart.js updates, URL table pagination
-│   └── fs.go                        # Go 1.16+ embed.FS embedding dashboard files into the binary
-├── testsite/                        # Local Test Website (37 Pages)
-│   ├── server.py                    # Multithreaded Python HTTP server with artificial delay
+│   │   ├── app.js                   # UI event wiring, keyboard shortcuts (Ctrl+B, Escape), modal forms
+│   │   ├── components.js            # SVG icons, status tags, worker cards, table row builders
+│   │   └── dashboard.js             # Adaptive telemetry polling, Chart.js distribution, pagination
+│   └── fs.go                        # Go embed.FS embedding dashboard files into the binary
+├── scripts/                         # Automated CI & Mock-Site E2E Suite
+│   ├── ci.ps1                       # Local CI runner (go vet, go test -race, mock E2E suite)
+│   └── run_e2e_mock.py              # Mock-site health, CLI crawl, dedup, HTTP 500 & pause/resume checks
+├── testsite/                        # Local Test Website (37 static HTML pages + dynamic error routes)
+│   ├── server.py                    # Multithreaded Python HTTP server with delay & /status-500 route
 │   ├── index.html                   # Testbed portal homepage
 │   ├── sitemap.html                 # Comprehensive site directory
-│   └── *.html                       # 35 academic OS topic pages, cross-links, and 404 test pages
+│   ├── fixtures/duplicate-test/     # Deterministic duplicate-discovery verification fixture
+│   └── *.html                       # Academic OS topic pages and intentional 404 test links
 ├── data/                            # Runtime Storage (Excluded from Git)
 │   ├── pages/                       # Downloaded HTML files (*.html)
 │   └── checkpoints/                 # Checkpoint snapshots (checkpoint.json, checkpoint.prev.json)
-├── docs/                            # Documentation & Architecture
+├── docs/                            # Documentation, Audits & Academic Reports
 │   ├── ARCHITECTURE.md              # Deep architectural specification
 │   ├── OS_CONCEPTS.md               # OS concept mapping for academic viva preparation
 │   ├── TECHNICAL_AUDIT.md           # Formal technical audit against course requirements
-│   └── REPORT_FACTS.md              # Comprehensive technical report reference
+│   ├── PERFORMANCE_BENCHMARK.md     # Multi-worker benchmark analysis and charts
+│   ├── DUPLICATE_DETECTION_TEST.md  # Duplicate URL prevention verification report
+│   └── REPORT_FACTS.md              # Verified technical fact reference
+├── .github/workflows/ci.yml         # Automated GitHub Actions workflow on push/PR to main
 ├── test_server.py                   # Root launcher for the Python test server
-├── go.mod                           # Go module definition
+├── go.mod                           # Go module definition (Go 1.27.3 / 1.22+ compatible)
 └── README.md                        # This document
 ```
 
@@ -282,7 +291,7 @@ python3 test_server.py
 By default:
 - **Server Address:** `http://127.0.0.1:9000/`
 - **Artificial Delay:** `2.0` seconds per request.
-- **Pages Available:** 37 distinct HTML pages + deliberate simulated 404 failure links (`nonexistent-page.html`, `missing-document.html`).
+- **Pages Available:** 37 static HTML pages plus intentional HTTP error routes (HTML `404` links such as `nonexistent-page.html` / `missing-document.html` and a dynamic `/status-500` route returning HTTP `500`).
 - **Request Logging:** Every incoming request prints timestamps, client IPs, worker thread names, and response durations in real-time.
 
 #### Customizing Test Server Options
@@ -305,10 +314,16 @@ In CLI mode, CrawlSync outputs live crawl logs directly to your terminal.
 > **Note on Localhost Crawling:** By default, CrawlSync blocks local IP addresses to prevent Server-Side Request Forgery (SSRF). When crawling `127.0.0.1` or `localhost`, always include the `--allow-local` flag.
 
 #### 1. Start a New Crawl
-Crawl the local test site using 4 concurrent workers, a maximum limit of 50 pages, and a maximum discovery depth of 4:
+Crawl the local test site using 4 concurrent workers, a maximum limit of 50 pages, and a maximum discovery depth of 4 (`0` crawls only the seed URL; `-1` disables the depth ceiling):
 ```bash
 # Windows PowerShell
 go run ./cmd/crawlsync --url http://127.0.0.1:9000/ --allow-local --workers 4 --max-pages 50 --max-depth 4
+
+# Seed-only crawl (depth 0)
+go run ./cmd/crawlsync --url http://127.0.0.1:9000/ --allow-local --max-depth 0
+
+# Unlimited depth traversal (-1)
+go run ./cmd/crawlsync --url http://127.0.0.1:9000/ --allow-local --max-pages 50 --max-depth -1
 
 # Linux / macOS
 go run ./cmd/crawlsync --url http://127.0.0.1:9000/ --allow-local --workers 4 --max-pages 50 --max-depth 4
@@ -386,13 +401,13 @@ The CrawlSync dashboard provides real-time visibility into the internal state of
 4. **Worker Activity Monitor:** Real-time card for every worker thread displaying its current status (`IDLE` vs `DOWNLOADING`) and the exact URL currently being fetched.
 5. **URL Explorer Table:** Comprehensive data grid displaying sequence numbers, URLs, status badges, HTTP status codes, payload sizes, download durations, and discovery depths.
 6. **Server-Side Pagination:** When discovered URLs exceed 20 items, pagination controls (`← Prev` and `Next →`) allow smooth browsing across multiple pages without browser lag.
-7. **Collapsible Sidebar:** Expand or collapse the navigation sidebar with a smooth animation. Press `Ctrl+B` (or `Cmd+B` on macOS) to toggle via keyboard. Preferences are saved in `localStorage`.
+7. **Collapsible Sidebar:** Expand or collapse the navigation sidebar smoothly. Press `Ctrl+B` (or `Cmd+B` on macOS) to toggle via keyboard. Preferences are saved in `localStorage`.
 8. **Mobile Off-Canvas Drawer:** On tablet and mobile screens ($\le 768\text{px}$), the sidebar transitions into a drawer with backdrop overlay.
-9. **Floating Control Pill:** Fixed, glassmorphic bottom control pill containing primary runtime actions:
-   - **Start:** Opens crawl configuration modal to initiate a new crawl.
-   - **Pause:** Temporarily halts job dispatching; in-flight downloads conclude normally.
+9. **Docked Control Bar:** Persistent bottom action bar containing primary runtime actions:
+   - **Start Crawl:** Opens the crawl configuration modal (URL, workers `1–20`, max pages, max depth `>= 0` or **Unlimited depth** `-1`, timeout, domain restriction, resume, and retry-failed options; press `Escape` to dismiss).
+   - **Pause:** Temporarily halts job dispatching via nil-channel gating; in-flight downloads conclude cleanly.
    - **Resume:** Resumes job dispatching from the pending queue.
-   - **Stop:** Issues a graceful termination signal and captures a shutdown checkpoint.
+   - **Stop:** Issues a graceful termination signal, drains active workers, and commits a shutdown checkpoint.
    - **Save Checkpoint:** Triggers an immediate, on-demand atomic checkpoint to disk.
 
 ---
@@ -415,10 +430,10 @@ Checkpoints are saved inside the `data/checkpoints/` directory:
 - `checkpoint.prev.json`: The previous valid backup (for automatic rollback if a write fails).
 
 ### How Atomic Persistence Works
-Writing directly to an existing file in-place is unsafe: an unexpected crash or power cut leaves the file truncated and unreadable. CrawlSync uses a **Two-Phase Commit Protocol**:
-1. Serialize JSON and write completely to a uniquely named temporary file: `checkpoint-<timestamp>-*.tmp`.
-2. Call `tmpFile.Sync()` to flush the OS page cache to physical storage (`fsync` / `FlushFileBuffers`).
-3. Rotate existing `checkpoint.json` into `checkpoint.prev.json`.
+Writing directly to an existing file in-place is unsafe: an unexpected crash or power cut leaves the file truncated and unreadable. CrawlSync uses an atomic temp-file replacement and backup rotation sequence:
+1. Serialize JSON and write completely to a uniquely named temporary file (`checkpoint-*.tmp`) or page temp file.
+2. Call `tmpFile.Sync()` to flush the OS page cache toward physical storage (`fsync` / `FlushFileBuffers`).
+3. Rotate existing `checkpoint.json` to `checkpoint.prev.json`, rolling back cleanly if moving the staged temp file fails.
 4. Atomically swap the temporary file into `checkpoint.json` using `os.Rename`.
 
 ### How Recovery Works
@@ -432,29 +447,27 @@ When launching with `--resume`:
 
 ---
 
-## 12. Testing
+## 12. Testing & Continuous Integration
 
-CrawlSync includes unit tests, integration tests, race detection tests, and end-to-end browser tests:
+CrawlSync includes unit tests, race-detection suites, and an automated mock-site end-to-end verification pipeline (`scripts/ci.ps1` locally on Windows, and `.github/workflows/ci.yml` on GitHub Actions for every push and pull request targeting `main`):
 
 ```bash
-# 1. Run all Go unit and concurrency tests with race detector
-go test -count=1 -race ./...
+# 1. Run all Go vet, race-detector unit/integration tests, and strict mock-site E2E checks (Windows PowerShell)
+powershell -ExecutionPolicy Bypass -File scripts/ci.ps1 -StrictHttpErrors
 
-# 2. Run Go vet static analysis
+# 2. Or run individual checks across any OS
 go vet ./...
-
-# 3. Validate frontend JavaScript syntax
+go test -count=1 -race ./...
 node -c web/js/api.js web/js/app.js web/js/components.js web/js/dashboard.js
-
-# 4. Verify test website accessibility (37 HTML pages + 404 links)
-python scratch/verify_testsite.py
-
-# 5. Run full end-to-end crawl and interactive Chrome CDP pagination test
-node scratch/test_stage1_e2e.mjs
-
-# 6. Run duplicate URL detection multi-worker integration suite (4 and 8 workers)
-python scratch/test_duplicate_detection.py
+python scripts/run_e2e_mock.py --strict-http-errors
 ```
+
+The automated mock-site E2E harness (`scripts/run_e2e_mock.py`) spins up `testsite/server.py` on an ephemeral port and verifies:
+1. Health checks across all 37 static HTML pages (`200 OK`), missing routes (`404 text/html`), and `/status-500` (`500 text/html`).
+2. Full 4-worker CLI crawl (`42` discovered URLs = `38` completed including `/` and `/index.html`, plus `4` failed).
+3. Duplicate-detection fixture crawl (`shared.html` scheduled, fetched, and persisted once).
+4. Strict HTTP error handling (confirming `/status-500` is marked `failed` with `0` saved error HTML files).
+5. Server-mode lifecycle (`Start` $\to$ `Pause` $\to$ `Checkpoint` $\to$ `Resume` $\to$ `Completed`).
 
 ### Dedicated Duplicate Detection & Single-Schedule Verification:
 For complete methodology, HTTP request log analysis, unit concurrency barrier tests (100 goroutines), and multi-worker trial data proving that shared URLs are scheduled, requested, and downloaded exactly once, see:
@@ -547,35 +560,55 @@ For complete experimental details, mathematical derivations, and Operating Syste
 
 ## 15. Limitations
 
-CrawlSync is intentionally designed as an academic demonstration of Operating Systems concurrency rather than a commercial web crawler:
+CrawlSync began as a single-node Operating Systems concurrency prototype and still has intentional scope limits as it evolves toward production distributed crawling:
 
-1. **No JavaScript Execution:** CrawlSync downloads raw HTML over HTTP/HTTPS. It does not run a headless browser engine (such as Chromium or V8) and cannot execute client-side single-page applications (React, Vue, Angular) that render content dynamically via client-side JavaScript.
-2. **Single-Node Architecture:** CrawlSync coordinates workers via in-memory Go channels on a single machine. It is not a distributed crawler (such as Apache Nutch) spanning multiple cluster nodes.
-3. **HTTP/HTML Scope Only:** The fetcher rejects non-HTML assets (PDFs, images, videos, audio, binary archives) based on `Content-Type` headers to conserve bandwidth and disk storage.
-4. **Robots.txt Scope:** Basic robots.txt politeness filtering is implemented, but complex extensions (such as `Crawl-Delay` per-IP rate throttling or dynamic sitemap XML ingestion) are not enabled by default.
+1. **No JavaScript Execution:** CrawlSync downloads raw HTML over HTTP/HTTPS. It does not run a headless browser engine (such as Chromium) and cannot execute client-side single-page applications that render content dynamically via client-side JavaScript.
+2. **Single-Node Channel Coordination:** Workers currently coordinate via in-memory Go channels and lock-protected registries on a single machine; multi-node distributed scheduling is planned in the upcoming roadmap below.
+3. **HTML-Only Fetcher Scope:** Today `Fetcher.Fetch` filters responses to HTML content (`text/html`, `application/xhtml+xml`) so non-HTML assets (images, PDFs, binaries) are skipped until asset-export milestones.
+4. **Politeness Features In Progress:** `robots.txt` directive enforcement and per-domain rate limiting / exponential backoff are specified in the active development roadmap and are not yet enabled in the runtime engine.
 
 ---
 
-## 16. Academic Context: Operating Systems Concepts Demonstrated
+## 16. Development Plan & Future Scope
+
+Following the completed OS assignment prototype, CrawlSync is being systematically hardened into a polite single-node crawler and then scaled into a distributed crawling platform:
+
+### Completed Hardening & Recent Improvements
+- **HTTP Status & Error Correctness:** `Fetcher.Fetch` classifies `2xx` responses separately from permanent `4xx` failures and retryable `429`/`5xx` statuses (`Retryable` and `RetryAfter` metadata), preventing HTTP error pages from being persisted as completed crawls.
+- **SSRF & Redirect Hardening:** Disables `HTTP_PROXY` environment forwarding when `--allow-local` is off, resolves redirect DNS targets against loopback/private IP ranges before following hops, enforces `SameDomainOnly` across HTTP redirects, and parses portless IPv6 literals cleanly during checkpoint recovery.
+- **Concurrency & Recovery Reliability Audit:** Fixed an empty `storageDir` worker race in `NewWorkerPool`, decoupled supervision shutdown cancellation cleanly, made checkpoint backup rotation rollback-safe, normalized Windows/POSIX saved paths on restore, and consolidated duplicate service/lifecycle code paths.
+- **Depth Semantics (`--max-depth`):** Added full support for `0` (seed-only single-page crawl) and `-1` (unlimited depth), preserved cleanly across checkpoint resume and exposed via the REST API and dashboard modal.
+- **Refined Monitoring Console & Automated CI:** Redesigned the embedded dashboard around a calm graphite operational layout with accessible controls (`Escape` modal dismissal, dynamic host:port reporting) and established repeatable CI checks (`scripts/ci.ps1` and `.github/workflows/ci.yml`).
+
+### Planned Engineering Roadmap
+1. **RFC 9309 `robots.txt` Compliance (Next):** Per-host `RobotsCache` with `singleflight` request deduplication, bounded 24h LRU caching, 500 KiB body cap, `Allow`/`Disallow` rule matching (`4xx` allow-all, `5xx`/timeout fail-closed), bounded `Crawl-delay` extraction, blocked URL counters, and `-ignore-robots` opt-out.
+2. **Per-Domain Rate Limiting & Retry Scheduler:** Replace the flat pending queue with a non-blocking single-owner `HostFrontier` using per-domain token buckets and checkpointed jittered exponential backoff (`Retry-After` honoring for `429`/`503`/timeouts) so slow domains never stall unrelated hosts or pause/stop latency.
+3. **Storage Decoupling & Filesystem Sharding:** Extract `Frontier`, `URLStore`, and `SessionStore` interfaces so in-memory stores can swap cleanly for persistent backends, and shard `data/pages/` into hash-prefixed directories to eliminate flat-directory filesystem bottlenecks at scale.
+4. **Distributed Crawling Architecture:** Scale out horizontally with a host-partitioned Coordinator and stateless Worker nodes coordinated via task leases (`ACK`/`NACK`), worker heartbeats, shared `robots.txt`/deduplication state, and cluster-wide monitoring in the dashboard.
+5. **Long-Term Application & Optimization Goals:** Evolve the engine into a generalized **Any-Site to Markdown + Images ZIP** web exporter backed by persistent SQL (`SQLite`/`PostgreSQL`) metadata and object storage, alongside `O(1)` incremental telemetry counters, asynchronous background checkpointing, `Sitemap:` discovery, and optional API authentication.
+
+---
+
+## 17. Academic Context: Operating Systems Concepts Demonstrated
 
 | Operating Systems Concept | Real Implementation in CrawlSync |
 | :--- | :--- |
 | **Multithreading & Concurrency** | Bounded worker pool of goroutines executing overlapping network I/O in `internal/controller/worker.go`. |
 | **Amdahl's Law & Speedup Limits** | Measured speedup plateaus at 4.86x–5.62x due to serial bottlenecks (seed discovery ramp-up, queue drainage, and mutex locking) documented in `docs/PERFORMANCE_BENCHMARK.md`. |
 | **I/O-Bound Concurrency Scaling** | Demonstrated empirically: 100ms artificial network latency yields higher speedup (5.62x) and efficiency (70.3%) than 20ms latency (4.86x / 60.7%). |
-| **Producer-Consumer Pattern** | Buffered Go channels (`jobsChan`, `resultsChan`) decoupling work generation from execution in `internal/controller/controller.go`. |
+| **Producer-Consumer Pattern** | Unbuffered `jobsChan` rendezvous and buffered `resultsChan` Go channels decoupling scheduling from execution in `internal/controller/controller.go`. |
 | **Critical Sections & Mutual Exclusion** | `sync.Mutex` and `sync.RWMutex` protecting shared in-memory registries in `internal/urlmanager/manager.go`. |
 | **Deadlock Avoidance** | Coffman circular wait eliminated by streaming discovered child URLs through a separate results pipeline. |
 | **Thread Barriers & Synchronization** | `sync.WaitGroup` used to barrier-synchronize clean worker draining during shutdown in `controller.go:Run()`. |
 | **Process State Persistence** | Serializing in-memory process memory to non-volatile secondary storage (`data/checkpoints/checkpoint.json`). |
-| **Atomic File Operations** | Two-phase commit using temporary files, OS directory entry swap (`os.Rename`), and backup rotation. |
+| **Atomic File Operations** | Temp-file staging (`os.CreateTemp`), `os.Rename` swap, and rollback-safe backup rotation (`checkpoint.prev.json`). |
 | **Filesystem Durability (fsync)** | Invoking `file.Sync()` before closing files to force write buffers from OS page cache onto physical media. |
 | **Signal Interception & Graceful Termination** | Trapping `SIGINT`/`SIGTERM` via `signal.NotifyContext` to flush state and exit with code 0 without data corruption. |
 | **Crash Recovery & Fault Tolerance** | Reconstructing execution state from disk, converting in-flight work back to pending, and avoiding duplicate work. |
 
 ---
 
-## 17. Course Attribution
+## 18. Course Attribution
 
 Developed for the **Operating Systems End-Term Project (Semester 5)**.  
 Built for academic exploration of concurrent systems programming, synchronization, and storage durability.
