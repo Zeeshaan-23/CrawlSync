@@ -252,7 +252,7 @@ class CrawlSyncAPI {
    * @param {string} [config.url] Target URL (required unless resume is true)
    * @param {number} [config.workers] 1-20
    * @param {number} [config.max_pages] >= 1
-   * @param {number} [config.max_depth] >= 0
+   * @param {number} [config.max_depth] >= 0 (0 = seed only) or -1 (unlimited)
    * @param {number} [config.timeout_seconds] >= 1
    * @param {boolean} [config.same_domain]
    * @param {boolean} [config.resume]

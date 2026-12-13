@@ -103,8 +103,8 @@ func ValidateForRecovery(cp *Checkpoint, opts RecoveryValidationOptions) error {
 	if cp.Config.MaxPages <= 0 {
 		return fmt.Errorf("invalid maxPages %d in checkpoint (must be positive)", cp.Config.MaxPages)
 	}
-	if cp.Config.MaxDepth < 0 {
-		return fmt.Errorf("invalid maxDepth %d in checkpoint (must be non-negative)", cp.Config.MaxDepth)
+	if cp.Config.MaxDepth < -1 {
+		return fmt.Errorf("invalid maxDepth %d in checkpoint (must be >= -1)", cp.Config.MaxDepth)
 	}
 	if cp.CumulativeElapsed < 0 {
 		return fmt.Errorf("invalid cumulativeElapsed %v in checkpoint", cp.CumulativeElapsed)
@@ -149,7 +149,7 @@ func ValidateForRecovery(cp *Checkpoint, opts RecoveryValidationOptions) error {
 		if item.Depth < 0 {
 			return fmt.Errorf("URL %s has negative depth %d", item.URL, item.Depth)
 		}
-		if cp.Config.MaxDepth > 0 && item.Depth > cp.Config.MaxDepth {
+		if cp.Config.MaxDepth >= 0 && item.Depth > cp.Config.MaxDepth {
 			return fmt.Errorf("URL %s depth %d exceeds configured maxDepth %d", item.URL, item.Depth, cp.Config.MaxDepth)
 		}
 

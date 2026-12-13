@@ -20,7 +20,7 @@ func main() {
 	targetURL := flag.String("url", "https://example.com", "Target start URL to crawl (new session)")
 	workers := flag.Int("workers", 5, "Number of concurrent worker goroutines (1-20)")
 	maxPages := flag.Int("max-pages", 10, "Maximum number of pages to crawl")
-	maxDepth := flag.Int("max-depth", 2, "Maximum link discovery depth")
+	maxDepth := flag.Int("max-depth", 2, "Maximum link discovery depth (0 = seed only, -1 = unlimited)")
 	timeoutSec := flag.Int("timeout", 10, "HTTP request timeout in seconds")
 	checkpointInterval := flag.Duration("checkpoint-interval", 30*time.Second, "Interval between periodic checkpoints (e.g. 10s, 30s)")
 	allowLocal := flag.Bool("allow-local", false, "Allow crawling localhost/private IP addresses")
@@ -71,6 +71,11 @@ func main() {
 		})
 		if err != nil {
 			fmt.Printf("[Recovery ERROR] Checkpoint recovery failed: %v\n", err)
+			os.Exit(1)
+		}
+
+		if *maxDepth < -1 {
+			fmt.Printf("[Config ERROR] Invalid max-depth %d: must be >= 0 or -1 for unlimited\n", *maxDepth)
 			os.Exit(1)
 		}
 
@@ -138,6 +143,11 @@ func main() {
 		fmt.Printf("Allow Local IPs:     %t\n", cfg.AllowLocal)
 		fmt.Printf("Retry Failed:        %t\n", *retryFailed)
 	} else {
+		if *maxDepth < -1 {
+			fmt.Printf("[Config ERROR] Invalid max-depth %d: must be >= 0 or -1 for unlimited\n", *maxDepth)
+			os.Exit(1)
+		}
+
 		storageDir := *storageDirFlag
 		checkpointDir := *checkpointDirFlag
 		if checkpointDir == "" {

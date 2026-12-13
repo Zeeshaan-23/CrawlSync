@@ -786,3 +786,74 @@ func TestService_StopMidCrawl(t *testing.T) {
 	}
 	t.Errorf("goroutine count elevated after StopCrawl: baseline=%d, current=%d", baselineGoroutines, runtime.NumGoroutine())
 }
+
+func TestService_ResumePreservesMaxDepthZeroAndUnlimited(t *testing.T) {
+	ts := createTestHTTPSite()
+	defer ts.Close()
+
+	tests := []struct {
+		name          string
+		depth         int
+		wantCompleted int
+	}{
+		{name: "SeedOnly_0", depth: 0, wantCompleted: 1},
+		{name: "Unlimited_-1", depth: -1, wantCompleted: 4},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tempDir, err := os.MkdirTemp("", "crawlsync_svc_maxdepth_*")
+			if err != nil {
+				t.Fatalf("failed creating temp dir: %v", err)
+			}
+			defer os.RemoveAll(tempDir)
+
+			s := NewCrawlerService(ServiceOptions{
+				DefaultStorageDir:    filepath.Join(tempDir, "pages"),
+				DefaultCheckpointDir: filepath.Join(tempDir, "checkpoints"),
+				AllowLocal:           true,
+			})
+
+			d := tc.depth
+			if _, err := s.StartCrawl(StartCrawlRequest{
+				URL:          ts.URL + "/",
+				Workers:      1,
+				MaxPages:     10,
+				MaxDepth:     &d,
+				PauseOnStart: true,
+			}); err != nil {
+				t.Fatalf("initial StartCrawl failed: %v", err)
+			}
+			if _, err := s.CreateCheckpoint(); err != nil {
+				t.Fatalf("CreateCheckpoint failed: %v", err)
+			}
+			if err := s.StopCrawl(); err != nil {
+				t.Fatalf("StopCrawl failed: %v", err)
+			}
+
+			resumed, err := s.StartCrawl(StartCrawlRequest{
+				Resume:       true,
+				PauseOnStart: true,
+			})
+			if err != nil {
+				t.Fatalf("resume StartCrawl failed: %v", err)
+			}
+			if resumed.MaxDepth != tc.depth {
+				t.Fatalf("resumed MaxDepth = %d, want %d", resumed.MaxDepth, tc.depth)
+			}
+
+			if err := s.ResumeCrawl(); err != nil {
+				t.Fatalf("ResumeCrawl failed: %v", err)
+			}
+			waitForState(t, s, StateCompleted, 5*time.Second)
+
+			stats, err := s.GetStats()
+			if err != nil {
+				t.Fatalf("GetStats failed: %v", err)
+			}
+			if stats.Completed != tc.wantCompleted {
+				t.Errorf("completed = %d, want %d for maxDepth=%d", stats.Completed, tc.wantCompleted, tc.depth)
+			}
+		})
+	}
+}

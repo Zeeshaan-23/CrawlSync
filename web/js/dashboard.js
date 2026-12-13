@@ -495,7 +495,11 @@ class DashboardController {
     // Session Details
     if (this.dom.sessionStartURL) this.dom.sessionStartURL.textContent = status.start_url || '--';
     if (this.dom.sessionMaxPages) this.dom.sessionMaxPages.textContent = status.max_pages ? String(status.max_pages) : '--';
-    if (this.dom.sessionMaxDepth) this.dom.sessionMaxDepth.textContent = status.max_depth !== undefined ? String(status.max_depth) : '--';
+    if (this.dom.sessionMaxDepth) {
+      this.dom.sessionMaxDepth.textContent = status.session_id
+        ? (status.max_depth === -1 ? 'Unlimited' : String(status.max_depth))
+        : '--';
+    }
     if (this.dom.sessionWorkers) this.dom.sessionWorkers.textContent = status.worker_count ? `${status.worker_count} Goroutines` : '--';
     if (this.dom.sessionDomainPolicy) {
       this.dom.sessionDomainPolicy.textContent = status.session_id

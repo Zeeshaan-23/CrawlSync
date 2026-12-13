@@ -53,7 +53,7 @@ type StartCrawlRequest struct {
 	URL                string
 	Workers            int
 	MaxPages           int
-	MaxDepth           int
+	MaxDepth           *int // 0 = seed-only, -1 = unlimited; defaults to 2 (or checkpoint on resume) when nil
 	TimeoutSeconds     int
 	SameDomain         *bool // Defaults to true if nil
 	StorageDir         string
@@ -73,7 +73,7 @@ type CrawlStatusInfo struct {
 	StartURL          string         `json:"start_url,omitempty"`
 	WorkerCount       int            `json:"worker_count,omitempty"`
 	MaxPages          int            `json:"max_pages,omitempty"`
-	MaxDepth          int            `json:"max_depth,omitempty"`
+	MaxDepth          int            `json:"max_depth"`
 	SameDomain        bool           `json:"same_domain"`
 	CumulativeElapsed time.Duration  `json:"cumulative_elapsed"`
 	IsResumed         bool           `json:"is_resumed"`
@@ -213,9 +213,13 @@ func (s *CrawlerService) startSessionInternal(req StartCrawlRequest, pauseOnStar
 		maxPages = 20
 	}
 
-	maxDepth := req.MaxDepth
-	if maxDepth < 0 {
-		maxDepth = 2
+	if req.MaxDepth != nil && *req.MaxDepth < -1 {
+		return nil, fmt.Errorf("%w: max_depth must be >= 0 or -1 for unlimited", ErrInvalidConfiguration)
+	}
+
+	maxDepth := 2
+	if req.MaxDepth != nil {
+		maxDepth = *req.MaxDepth
 	}
 
 	timeout := 10 * time.Second
@@ -254,7 +258,9 @@ func (s *CrawlerService) startSessionInternal(req StartCrawlRequest, pauseOnStar
 		if req.MaxPages <= 0 && cp.Config.MaxPages > 0 {
 			maxPages = cp.Config.MaxPages
 		}
-		if req.MaxDepth <= 0 && cp.Config.MaxDepth > 0 {
+		if req.MaxDepth != nil {
+			maxDepth = *req.MaxDepth
+		} else {
 			maxDepth = cp.Config.MaxDepth
 		}
 		if req.SameDomain == nil {

@@ -580,8 +580,8 @@ func (c *Controller) CreateCheckpoint() (*state.Checkpoint, error) {
 // scheduleDiscoveredLinks filters and schedules newly extracted hyperlinks.
 // Only the Controller modifies the scheduling state; workers only return discovered URLs.
 func (c *Controller) scheduleDiscoveredLinks(pendingJobs *[]Job, links []string, nextDepth int, allowNewPending bool) {
-	// Respect max depth bound
-	if c.config.MaxDepth > 0 && nextDepth > c.config.MaxDepth {
+	// Respect max depth bound (MaxDepth < 0 disables depth limit; 0 limits to seed URL)
+	if c.config.MaxDepth >= 0 && nextDepth > c.config.MaxDepth {
 		return
 	}
 

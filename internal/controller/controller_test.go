@@ -1961,3 +1961,69 @@ func TestController_PeriodicCheckpointWhilePaused(t *testing.T) {
 		t.Errorf("expected at least 1 pending URL in checkpoint, got %d", cp.Stats.Pending)
 	}
 }
+
+func TestController_MaxDepthModes(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/":
+			fmt.Fprint(w, `<a href="/d1">d1</a>`)
+		case "/d1":
+			fmt.Fprint(w, `<a href="/d2">d2</a>`)
+		case "/d2":
+			fmt.Fprint(w, `<a href="/d3">d3</a>`)
+		case "/d3":
+			fmt.Fprint(w, `<p>leaf</p>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	tests := []struct {
+		name           string
+		maxDepth       int
+		wantDiscovered int
+		wantCompleted  int
+	}{
+		{name: "SeedOnly_Zero", maxDepth: 0, wantDiscovered: 1, wantCompleted: 1},
+		{name: "Unlimited_MinusOne", maxDepth: -1, wantDiscovered: 4, wantCompleted: 4},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tempDir, err := os.MkdirTemp("", "crawlsync_maxdepth_*")
+			if err != nil {
+				t.Fatalf("failed to create temp dir: %v", err)
+			}
+			defer os.RemoveAll(tempDir)
+
+			cfg := Config{
+				StartURL:           ts.URL + "/",
+				WorkerCount:        2,
+				MaxPages:           10,
+				MaxDepth:           tc.maxDepth,
+				RequestTimeout:     2 * time.Second,
+				StorageDir:         filepath.Join(tempDir, "pages"),
+				CheckpointDir:      filepath.Join(tempDir, "checkpoints"),
+				CheckpointInterval: 0,
+				SameDomainOnly:     true,
+				AllowLocal:         true,
+			}
+
+			ctrl, err := NewController(cfg, nil)
+			if err != nil {
+				t.Fatalf("NewController failed: %v", err)
+			}
+			if err := ctrl.Run(context.Background()); err != nil {
+				t.Fatalf("ctrl.Run failed: %v", err)
+			}
+
+			stats := ctrl.GetStats()
+			if stats.TotalDiscovered != tc.wantDiscovered || stats.Completed != tc.wantCompleted {
+				t.Errorf("maxDepth=%d: got discovered=%d completed=%d, want discovered=%d completed=%d",
+					tc.maxDepth, stats.TotalDiscovered, stats.Completed, tc.wantDiscovered, tc.wantCompleted)
+			}
+		})
+	}
+}

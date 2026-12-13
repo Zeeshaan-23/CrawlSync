@@ -280,11 +280,11 @@ func (h *apiHandler) handleCrawlStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if dto.MaxDepth != nil {
-		if *dto.MaxDepth < 0 {
-			writeError(w, http.StatusBadRequest, "INVALID_CONFIGURATION", "max_depth must be a non-negative integer")
+		if *dto.MaxDepth < -1 {
+			writeError(w, http.StatusBadRequest, "INVALID_CONFIGURATION", "max_depth must be >= 0 or -1 for unlimited")
 			return
 		}
-		req.MaxDepth = *dto.MaxDepth
+		req.MaxDepth = dto.MaxDepth
 	}
 
 	if dto.TimeoutSeconds != nil {

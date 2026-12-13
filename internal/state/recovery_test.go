@@ -548,3 +548,49 @@ func TestIsDisallowedHostname(t *testing.T) {
 		})
 	}
 }
+
+func TestRecovery_Validation_MaxDepthModes(t *testing.T) {
+	opts := RecoveryValidationOptions{
+		AllowLocal: false,
+		StorageDir: "data/pages",
+	}
+
+	t.Run("SeedOnly_ZeroValidAtDepth0", func(t *testing.T) {
+		cp := validTestCheckpoint()
+		cp.Config.MaxDepth = 0
+		for i := range cp.URLs {
+			cp.URLs[i].Depth = 0
+		}
+		if err := ValidateForRecovery(cp, opts); err != nil {
+			t.Fatalf("expected maxDepth=0 with depth 0 items to be valid, got: %v", err)
+		}
+	})
+
+	t.Run("SeedOnly_ZeroRejectsDepth1", func(t *testing.T) {
+		cp := validTestCheckpoint()
+		cp.Config.MaxDepth = 0
+		cp.URLs[2].Depth = 1
+		err := ValidateForRecovery(cp, opts)
+		if err == nil || !strings.Contains(err.Error(), "exceeds configured maxDepth") {
+			t.Fatalf("expected maxDepth exceeded error for maxDepth=0 with depth 1 item, got: %v", err)
+		}
+	})
+
+	t.Run("Unlimited_MinusOneValidWithDeepItems", func(t *testing.T) {
+		cp := validTestCheckpoint()
+		cp.Config.MaxDepth = -1
+		cp.URLs[2].Depth = 5
+		if err := ValidateForRecovery(cp, opts); err != nil {
+			t.Fatalf("expected maxDepth=-1 (unlimited) to accept deep items, got: %v", err)
+		}
+	})
+
+	t.Run("BelowMinusOneRejected", func(t *testing.T) {
+		cp := validTestCheckpoint()
+		cp.Config.MaxDepth = -2
+		err := ValidateForRecovery(cp, opts)
+		if err == nil || !strings.Contains(err.Error(), "must be >= -1") {
+			t.Fatalf("expected maxDepth < -1 error, got: %v", err)
+		}
+	})
+}

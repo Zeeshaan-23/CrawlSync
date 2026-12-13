@@ -252,7 +252,7 @@ func TestHandlers_InvalidNumericConfiguration(t *testing.T) {
 		`{"url":"https://example.com","workers":0}`,
 		`{"url":"https://example.com","workers":25}`,
 		`{"url":"https://example.com","max_pages":0}`,
-		`{"url":"https://example.com","max_depth":-1}`,
+		`{"url":"https://example.com","max_depth":-2}`,
 		`{"url":"https://example.com","timeout_seconds":0}`,
 	}
 
@@ -888,4 +888,52 @@ func TestHandlers_CORSVerification(t *testing.T) {
 	if recDisallowed.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Errorf("expected no CORS header for disallowed origin, got: %s", recDisallowed.Header().Get("Access-Control-Allow-Origin"))
 	}
+}
+
+func TestHandlers_MaxDepthZeroAndUnlimited(t *testing.T) {
+	ts := createTestHTTPSite()
+	defer ts.Close()
+
+	t.Run("SeedOnly_ZeroSerializesExplicitly", func(t *testing.T) {
+		svc, handler, _ := setupTestHandler(t)
+		body := `{"url":"` + ts.URL + `/","workers":1,"max_pages":5,"max_depth":0,"pause_on_start":true}`
+		req := httptest.NewRequest(http.MethodPost, "/api/crawl/start", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 for max_depth=0, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"max_depth":0`) {
+			t.Errorf("expected start response to serialize max_depth:0, got: %s", rec.Body.String())
+		}
+
+		statusReq := httptest.NewRequest(http.MethodGet, "/api/crawl/status", nil)
+		statusRec := httptest.NewRecorder()
+		handler.ServeHTTP(statusRec, statusReq)
+		if !strings.Contains(statusRec.Body.String(), `"max_depth":0`) {
+			t.Errorf("expected status JSON to include max_depth:0 without omitempty drop, got: %s", statusRec.Body.String())
+		}
+
+		_ = svc.StopCrawl()
+	})
+
+	t.Run("Unlimited_MinusOneAccepted", func(t *testing.T) {
+		svc, handler, _ := setupTestHandler(t)
+		body := `{"url":"` + ts.URL + `/","workers":1,"max_pages":5,"max_depth":-1,"pause_on_start":true}`
+		req := httptest.NewRequest(http.MethodPost, "/api/crawl/start", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 for max_depth=-1, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"max_depth":-1`) {
+			t.Errorf("expected start response to serialize max_depth:-1, got: %s", rec.Body.String())
+		}
+
+		_ = svc.StopCrawl()
+	})
 }

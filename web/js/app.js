@@ -225,6 +225,22 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  // Unlimited depth checkbox toggles numeric depth input
+  const checkUnlimitedDepth = document.getElementById('input-crawl-max-depth-unlimited');
+  const inputMaxDepth = document.getElementById('input-crawl-max-depth');
+  if (checkUnlimitedDepth && inputMaxDepth) {
+    checkUnlimitedDepth.addEventListener('change', () => {
+      if (checkUnlimitedDepth.checked) {
+        inputMaxDepth.disabled = true;
+        inputMaxDepth.required = false;
+      } else {
+        inputMaxDepth.disabled = false;
+        inputMaxDepth.required = true;
+        if (!inputMaxDepth.value) inputMaxDepth.value = '2';
+      }
+    });
+  }
+
   if (formStart) {
     formStart.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -232,7 +248,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const urlVal = inputUrl ? inputUrl.value.trim() : '';
       const workersVal = parseInt(document.getElementById('input-crawl-workers')?.value || '5', 10);
       const maxPagesVal = parseInt(document.getElementById('input-crawl-max-pages')?.value || '10', 10);
-      const maxDepthVal = parseInt(document.getElementById('input-crawl-max-depth')?.value || '2', 10);
+      const parsedDepth = parseInt(inputMaxDepth?.value ?? '2', 10);
+      const maxDepthVal = (checkUnlimitedDepth && checkUnlimitedDepth.checked)
+        ? -1
+        : (Number.isNaN(parsedDepth) ? 2 : parsedDepth);
       const timeoutVal = parseInt(document.getElementById('input-crawl-timeout')?.value || '10', 10);
       const sameDomainVal = document.getElementById('input-crawl-same-domain')?.checked ?? true;
       const isResume = checkResume ? checkResume.checked : false;
