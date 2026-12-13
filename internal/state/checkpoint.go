@@ -161,28 +161,55 @@ func (cm *CheckpointManager) Save(sessionID string, cfg CheckpointConfig, snap u
 
 // commitFile handles atomic replacement across Windows and POSIX while maintaining a backup.
 func (cm *CheckpointManager) commitFile(tmpPath, targetPath, backupPath string) error {
+	return commitFileWithRename(tmpPath, targetPath, backupPath, os.Rename)
+}
+
+func commitFileWithRename(tmpPath, targetPath, backupPath string, rename func(string, string) error) error {
 	targetExists := false
 	if _, err := os.Stat(targetPath); err == nil {
 		targetExists = true
 	}
 
+	var staleBackupPath string
 	if targetExists {
+		// Preserve any existing backup until targetPath -> backupPath succeeds
+		if _, err := os.Stat(backupPath); err == nil {
+			staleFile, errTmp := os.CreateTemp(filepath.Dir(backupPath), "checkpoint-prev-*.tmp")
+			if errTmp != nil {
+				return fmt.Errorf("failed staging previous backup: %w", errTmp)
+			}
+			staleBackupPath = staleFile.Name()
+			_ = staleFile.Close()
+			_ = os.Remove(staleBackupPath)
+			if errRen := rename(backupPath, staleBackupPath); errRen != nil {
+				return fmt.Errorf("failed staging previous backup: %w", errRen)
+			}
+		}
+
 		// Rotate existing checkpoint to backup
-		_ = os.Remove(backupPath)
-		if err := os.Rename(targetPath, backupPath); err != nil {
+		if err := rename(targetPath, backupPath); err != nil {
+			if staleBackupPath != "" {
+				_ = rename(staleBackupPath, backupPath)
+			}
 			return fmt.Errorf("failed to rotate existing checkpoint to backup: %w", err)
 		}
 	}
 
 	// Move new temporary checkpoint into place
-	if err := os.Rename(tmpPath, targetPath); err != nil {
+	if err := rename(tmpPath, targetPath); err != nil {
 		// Attempt rollback if rename failed and backup exists
 		if targetExists {
-			_ = os.Rename(backupPath, targetPath)
+			_ = rename(backupPath, targetPath)
+			if staleBackupPath != "" {
+				_ = rename(staleBackupPath, backupPath)
+			}
 		}
 		return fmt.Errorf("failed to rename tmp file to checkpoint: %w", err)
 	}
 
+	if staleBackupPath != "" {
+		_ = os.Remove(staleBackupPath)
+	}
 	return nil
 }
 

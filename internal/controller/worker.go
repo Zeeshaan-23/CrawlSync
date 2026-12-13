@@ -76,6 +76,9 @@ func NewWorkerPool(count int, f *fetcher.Fetcher, storageDir string, sameDomain 
 	if count > 20 {
 		count = 20
 	}
+	if storageDir == "" {
+		storageDir = filepath.Join("data", "pages")
+	}
 
 	wp := &WorkerPool{
 		workerCount: count,
@@ -233,11 +236,12 @@ var invalidFileChars = regexp.MustCompile(`[^a-zA-Z0-9_\-\.]`)
 // savePageToDisk saves downloaded HTML content to the designated storage directory.
 // Uses a sanitised slug + SHA-256 hash to ensure collision-free, cross-platform valid filenames.
 func (wp *WorkerPool) savePageToDisk(pageURL string, body []byte) (string, error) {
-	if wp.storageDir == "" {
-		wp.storageDir = filepath.Join("data", "pages")
+	storageDir := wp.storageDir
+	if storageDir == "" {
+		storageDir = filepath.Join("data", "pages")
 	}
 
-	if err := os.MkdirAll(wp.storageDir, 0755); err != nil {
+	if err := os.MkdirAll(storageDir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create storage directory: %w", err)
 	}
 
@@ -259,7 +263,7 @@ func (wp *WorkerPool) savePageToDisk(pageURL string, body []byte) (string, error
 	hashHex := hex.EncodeToString(hash[:])[:12]
 
 	filename := fmt.Sprintf("%s_%s.html", slug, hashHex)
-	fullPath := filepath.Join(wp.storageDir, filename)
+	fullPath := filepath.Join(storageDir, filename)
 
 	// OS CONCEPT - ATOMIC FILE WRITING:
 	// Prevent partial/corrupted writes if interrupted during I/O.
@@ -267,7 +271,7 @@ func (wp *WorkerPool) savePageToDisk(pageURL string, body []byte) (string, error
 	// 2. Explicitly flush disk buffers to storage media via Sync().
 	// 3. Atomically rename the temporary file to its final destination.
 	tmpPattern := fmt.Sprintf("%s_%s-*.tmp", slug, hashHex)
-	tmpFile, err := os.CreateTemp(wp.storageDir, tmpPattern)
+	tmpFile, err := os.CreateTemp(storageDir, tmpPattern)
 	if err != nil {
 		return "", fmt.Errorf("failed creating temp file for page: %w", err)
 	}
@@ -295,7 +299,7 @@ func (wp *WorkerPool) savePageToDisk(pageURL string, body []byte) (string, error
 	}
 
 	// Commit atomically: preserve existing destination if commit fails
-	if err := replaceFileWithBackup(tmpPath, fullPath, wp.storageDir); err != nil {
+	if err := replaceFileWithBackup(tmpPath, fullPath, storageDir); err != nil {
 		return "", fmt.Errorf("atomic replacement failed for %s: %w", fullPath, err)
 	}
 

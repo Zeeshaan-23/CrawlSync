@@ -360,7 +360,7 @@ func (m *Manager) Restore(records []URLItem, opts RestoreOptions) error {
 						}
 					}
 					if !demote {
-						fi, err := os.Stat(item.SavedPath)
+						fi, err := os.Stat(absSaved)
 						if err != nil || fi.Size() == 0 {
 							demote = true
 						}

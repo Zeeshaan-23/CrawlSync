@@ -199,7 +199,10 @@ class DashboardController {
 
     if (isOnline) {
       this.dom.connectionBadge.className = 'conn-indicator conn-online';
-      if (this.dom.connectionText) this.dom.connectionText.textContent = 'Connected (127.0.0.1:8080)';
+      if (this.dom.connectionText) {
+        const target = this.api.baseURL || (typeof window !== 'undefined' && window.location && window.location.host) || '127.0.0.1:8080';
+        this.dom.connectionText.textContent = `Connected (${target})`;
+      }
     } else {
       this.dom.connectionBadge.className = 'conn-indicator conn-offline';
       if (this.dom.connectionText) {
@@ -494,7 +497,11 @@ class DashboardController {
     if (this.dom.sessionMaxPages) this.dom.sessionMaxPages.textContent = status.max_pages ? String(status.max_pages) : '--';
     if (this.dom.sessionMaxDepth) this.dom.sessionMaxDepth.textContent = status.max_depth !== undefined ? String(status.max_depth) : '--';
     if (this.dom.sessionWorkers) this.dom.sessionWorkers.textContent = status.worker_count ? `${status.worker_count} Goroutines` : '--';
-    if (this.dom.sessionDomainPolicy) this.dom.sessionDomainPolicy.textContent = status.session_id ? 'Same Domain Only' : '--';
+    if (this.dom.sessionDomainPolicy) {
+      this.dom.sessionDomainPolicy.textContent = status.session_id
+        ? (status.same_domain === false ? 'Cross-Domain Allowed' : 'Same Domain Only')
+        : '--';
+    }
   }
 
   /**

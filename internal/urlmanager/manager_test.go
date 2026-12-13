@@ -2,6 +2,9 @@ package urlmanager
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -268,5 +271,42 @@ func TestURLManager_DeterministicDuplicateTargetConcurrency(t *testing.T) {
 	}
 	if snap.URLs[0].Normalized != "http://127.0.0.1:9000/shared.html" {
 		t.Fatalf("expected normalized URL http://127.0.0.1:9000/shared.html, got %s", snap.URLs[0].Normalized)
+	}
+}
+
+func TestRestore_BackslashSavedPath(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "crawlsync_restore_bs_*")
+	if err != nil {
+		t.Fatalf("failed creating temp dir: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	realFile := filepath.Join(tempDir, "page.html")
+	if err := os.WriteFile(realFile, []byte("<html>ok</html>"), 0644); err != nil {
+		t.Fatalf("failed writing page file: %v", err)
+	}
+
+	backslashPath := strings.ReplaceAll(realFile, "/", "\\")
+	mgr := NewManager()
+	records := []URLItem{
+		{
+			Sequence:   1,
+			URL:        "https://example.com/",
+			Normalized: "https://example.com/",
+			Status:     StatusCompleted,
+			SavedPath:  backslashPath,
+		},
+	}
+
+	if err := mgr.Restore(records, RestoreOptions{StorageDir: tempDir}); err != nil {
+		t.Fatalf("Restore failed: %v", err)
+	}
+
+	got, ok := mgr.GetStatus("https://example.com/")
+	if !ok {
+		t.Fatal("expected restored URL record to exist")
+	}
+	if got.Status != StatusCompleted {
+		t.Fatalf("expected StatusCompleted for backslash SavedPath %q, got %s", backslashPath, got.Status)
 	}
 }

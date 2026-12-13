@@ -227,7 +227,9 @@ const Components = {
     const codeBadge = this.renderHTTPCodeBadge(item.status_code);
     const sizeStr = item.size ? this.formatBytes(item.size) : '--';
     const durationStr = item.duration_ms ? `${item.duration_ms} ms` : '--';
-    const pathStr = item.saved_path ? this.escapeHTML(item.saved_path) : '--';
+    const rawPath = item.saved_path || '';
+    const pathTitle = this.escapeHTML(rawPath || '--');
+    const pathDisplay = rawPath ? this.escapeHTML(this.truncate(rawPath, 25)) : '--';
 
     return `
       <tr class="url-table-row status-${item.status}">
@@ -243,7 +245,7 @@ const Components = {
         <td class="col-code">${codeBadge}</td>
         <td class="col-size">${sizeStr}</td>
         <td class="col-duration">${durationStr}</td>
-        <td class="col-path" title="${pathStr}">${this.truncate(pathStr, 25)}</td>
+        <td class="col-path" title="${pathTitle}">${pathDisplay}</td>
       </tr>
     `;
   },

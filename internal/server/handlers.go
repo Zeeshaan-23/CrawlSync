@@ -340,6 +340,7 @@ func (h *apiHandler) handleCrawlStatus(w http.ResponseWriter, r *http.Request) {
 		WorkerCount:       st.WorkerCount,
 		MaxPages:          st.MaxPages,
 		MaxDepth:          st.MaxDepth,
+		SameDomain:        st.SameDomain,
 		CumulativeElapsed: st.CumulativeElapsed.Milliseconds(),
 		IsResumed:         st.IsResumed,
 		IsPaused:          st.IsPaused,

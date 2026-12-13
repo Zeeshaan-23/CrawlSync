@@ -50,6 +50,7 @@ type CrawlStatusResponseDTO struct {
 	WorkerCount       int    `json:"worker_count,omitempty"`
 	MaxPages          int    `json:"max_pages,omitempty"`
 	MaxDepth          int    `json:"max_depth,omitempty"`
+	SameDomain        bool   `json:"same_domain"`
 	CumulativeElapsed int64  `json:"cumulative_elapsed_ms"`
 	IsResumed         bool   `json:"is_resumed"`
 	IsPaused          bool   `json:"is_paused"`

@@ -278,4 +278,54 @@ func TestGenerateSessionID(t *testing.T) {
 	}
 }
 
+func TestCommitFile_RotationFailurePreservesBackup(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "crawlsync_cprotate_*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	targetPath := filepath.Join(tempDir, CheckpointFileName)
+	backupPath := filepath.Join(tempDir, BackupFileName)
+	tmpPath := filepath.Join(tempDir, "new.tmp")
+
+	if err := os.WriteFile(targetPath, []byte("current-valid"), 0644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.WriteFile(backupPath, []byte("previous-backup"), 0644); err != nil {
+		t.Fatalf("write backup: %v", err)
+	}
+	if err := os.WriteFile(tmpPath, []byte("next-candidate"), 0644); err != nil {
+		t.Fatalf("write tmp: %v", err)
+	}
+
+	simulatedErr := os.ErrPermission
+	failingRename := func(oldPath, newPath string) error {
+		if oldPath == targetPath && newPath == backupPath {
+			return simulatedErr
+		}
+		return os.Rename(oldPath, newPath)
+	}
+
+	if err := commitFileWithRename(tmpPath, targetPath, backupPath, failingRename); err == nil {
+		t.Fatal("expected rotation failure error, got nil")
+	}
+
+	gotBackup, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("backup checkpoint missing after rotation failure: %v", err)
+	}
+	if string(gotBackup) != "previous-backup" {
+		t.Fatalf("backup content = %q, want %q", string(gotBackup), "previous-backup")
+	}
+
+	gotTarget, err := os.ReadFile(targetPath)
+	if err != nil {
+		t.Fatalf("target checkpoint missing after rotation failure: %v", err)
+	}
+	if string(gotTarget) != "current-valid" {
+		t.Fatalf("target content = %q, want %q", string(gotTarget), "current-valid")
+	}
+}
+
 

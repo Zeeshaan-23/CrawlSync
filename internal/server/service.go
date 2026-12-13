@@ -74,6 +74,7 @@ type CrawlStatusInfo struct {
 	WorkerCount       int            `json:"worker_count,omitempty"`
 	MaxPages          int            `json:"max_pages,omitempty"`
 	MaxDepth          int            `json:"max_depth,omitempty"`
+	SameDomain        bool           `json:"same_domain"`
 	CumulativeElapsed time.Duration  `json:"cumulative_elapsed"`
 	IsResumed         bool           `json:"is_resumed"`
 	IsPaused          bool           `json:"is_paused"`
@@ -113,7 +114,6 @@ type CrawlerService struct {
 	activeManager    *urlmanager.Manager
 	sessionDoneChan  chan struct{}
 	lastRunError     error
-	sessionCancel    context.CancelFunc
 }
 
 // NewCrawlerService initializes a new service with the provided operator options.
@@ -323,14 +323,11 @@ func (s *CrawlerService) startSessionInternal(req StartCrawlRequest, pauseOnStar
 	s.activeSessionID = ctrl.SessionID()
 	s.lastRunError = nil
 
-	runCtx, cancel := context.WithCancel(context.Background())
-	s.sessionCancel = cancel
-
 	doneChan := make(chan struct{})
 	s.sessionDoneChan = doneChan
 
 	// 6. Launch asynchronous session supervisor
-	go s.superviseSession(ctrl, runCtx, ctrl.SessionID(), doneChan)
+	go s.superviseSession(ctrl, context.Background(), ctrl.SessionID(), doneChan)
 
 	infoState := s.state
 	info := &CrawlSessionInfo{
@@ -512,6 +509,7 @@ func (s *CrawlerService) GetStatus() CrawlStatusInfo {
 		WorkerCount: s.activeConfig.WorkerCount,
 		MaxPages:    s.activeConfig.MaxPages,
 		MaxDepth:    s.activeConfig.MaxDepth,
+		SameDomain:  s.activeConfig.SameDomainOnly,
 		IsPaused:    s.state == StatePaused,
 		IsResumed:   s.activeConfig.IsResumed,
 	}
