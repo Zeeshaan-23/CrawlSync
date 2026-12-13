@@ -123,21 +123,6 @@ document.addEventListener('DOMContentLoaded', () => {
     sidebarBackdrop.addEventListener('click', () => closeMobileSidebar(true));
   }
 
-  // Keyboard Navigation: Ctrl+B to toggle sidebar, Escape to close mobile drawer
-  document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && (e.key === 'b' || e.key === 'B')) {
-      if (window.innerWidth > 768) {
-        e.preventDefault();
-        const isCollapsed = appContainer ? appContainer.classList.contains('sidebar-collapsed') : false;
-        setSidebarCollapsed(!isCollapsed, true);
-      }
-    } else if (e.key === 'Escape') {
-      if (appContainer && appContainer.classList.contains('sidebar-mobile-open')) {
-        closeMobileSidebar(true);
-      }
-    }
-  });
-
   // ==========================================
   // Navigation & View Switching
   // ==========================================
@@ -178,72 +163,33 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // Pause Button
-  if (dashboard.dom.btnPause) {
-    dashboard.dom.btnPause.addEventListener('click', async () => {
+  const bindControlAction = (btn, action, onSuccess, fallbackErr, confirmMsg = null) => {
+    if (!btn) return;
+    btn.addEventListener('click', async () => {
+      if (confirmMsg && !window.confirm(confirmMsg)) return;
       try {
-        dashboard.dom.btnPause.disabled = true;
-        const res = await api.pauseCrawl();
-        Components.showToast(res.message || 'Crawl session paused', 'warning');
+        btn.disabled = true;
+        const res = await action();
+        const { msg, type } = onSuccess(res);
+        Components.showToast(msg, type);
         await dashboard.refreshAll();
       } catch (err) {
-        Components.showToast(err.message || 'Failed to pause crawl', 'error');
+        Components.showToast(err.message || fallbackErr, 'error');
       } finally {
         dashboard._syncControlButtons();
       }
     });
-  }
+  };
 
-  // Resume Button
-  if (dashboard.dom.btnResume) {
-    dashboard.dom.btnResume.addEventListener('click', async () => {
-      try {
-        dashboard.dom.btnResume.disabled = true;
-        const res = await api.resumeCrawl();
-        Components.showToast(res.message || 'Crawl session resumed', 'success');
-        await dashboard.refreshAll();
-      } catch (err) {
-        Components.showToast(err.message || 'Failed to resume crawl', 'error');
-      } finally {
-        dashboard._syncControlButtons();
-      }
-    });
-  }
-
-  // Stop Button
-  if (dashboard.dom.btnStop) {
-    dashboard.dom.btnStop.addEventListener('click', async () => {
-      const confirmed = window.confirm('Are you sure you want to stop the current crawl session? Active workers will drain and a final shutdown checkpoint will be committed.');
-      if (!confirmed) return;
-
-      try {
-        dashboard.dom.btnStop.disabled = true;
-        const res = await api.stopCrawl();
-        Components.showToast(res.message || 'Crawl session stopped', 'info');
-        await dashboard.refreshAll();
-      } catch (err) {
-        Components.showToast(err.message || 'Failed to stop crawl', 'error');
-      } finally {
-        dashboard._syncControlButtons();
-      }
-    });
-  }
-
-  // Checkpoint Button
-  if (dashboard.dom.btnCheckpoint) {
-    dashboard.dom.btnCheckpoint.addEventListener('click', async () => {
-      try {
-        dashboard.dom.btnCheckpoint.disabled = true;
-        const res = await api.createCheckpoint();
-        Components.showToast(`Manual checkpoint #${res.sequence} committed to disk successfully!`, 'success');
-        await dashboard.refreshAll();
-      } catch (err) {
-        Components.showToast(err.message || 'Failed to create checkpoint', 'error');
-      } finally {
-        dashboard._syncControlButtons();
-      }
-    });
-  }
+  bindControlAction(dashboard.dom.btnPause, () => api.pauseCrawl(),
+    (res) => ({ msg: res.message || 'Crawl session paused', type: 'warning' }), 'Failed to pause crawl');
+  bindControlAction(dashboard.dom.btnResume, () => api.resumeCrawl(),
+    (res) => ({ msg: res.message || 'Crawl session resumed', type: 'success' }), 'Failed to resume crawl');
+  bindControlAction(dashboard.dom.btnStop, () => api.stopCrawl(),
+    (res) => ({ msg: res.message || 'Crawl session stopped', type: 'info' }), 'Failed to stop crawl',
+    'Are you sure you want to stop the current crawl session? Active workers will drain and a final shutdown checkpoint will be committed.');
+  bindControlAction(dashboard.dom.btnCheckpoint, () => api.createCheckpoint(),
+    (res) => ({ msg: `Manual checkpoint #${res.sequence} committed to disk successfully!`, type: 'success' }), 'Failed to create checkpoint');
 
   // Manual Refresh Button
   if (dashboard.dom.btnRefresh) {
@@ -440,11 +386,18 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // ==========================================
-  // Keyboard Shortcut Esc to Close Modals
-  // ==========================================
+  // Keyboard Shortcuts: Ctrl+B to toggle sidebar, Escape to close drawer/modals
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'b' || e.key === 'B')) {
+      if (window.innerWidth > 768) {
+        e.preventDefault();
+        const isCollapsed = appContainer ? appContainer.classList.contains('sidebar-collapsed') : false;
+        setSidebarCollapsed(!isCollapsed, true);
+      }
+    } else if (e.key === 'Escape') {
+      if (appContainer && appContainer.classList.contains('sidebar-mobile-open')) {
+        closeMobileSidebar(true);
+      }
       closeStartModal();
       closeSettingsModal();
     }

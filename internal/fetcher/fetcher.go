@@ -171,26 +171,7 @@ func New(cfg Config) *Fetcher {
 
 // isDisallowedIP verifies if an IP belongs to private/internal/loopback ranges.
 func isDisallowedIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	// Check loopback (127.0.0.0/8, ::1)
-	if ip.IsLoopback() {
-		return true
-	}
-	// Check link-local (169.254.0.0/16, fe80::/10)
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return true
-	}
-	// Check unspecified (0.0.0.0, ::)
-	if ip.IsUnspecified() {
-		return true
-	}
-	// Check RFC 1918 private IPv4 & RFC 4193 private IPv6
-	if ip.IsPrivate() {
-		return true
-	}
-	return false
+	return ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsPrivate()
 }
 
 // Fetch executes an HTTP GET request on the given URL, enforces timeouts, checks Content-Type,

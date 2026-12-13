@@ -493,7 +493,7 @@ func TestWorker_PageReplacement_PreservesExistingOnFailure(t *testing.T) {
 
 	// Case 1: Failed replacement when tmpPath does not exist
 	nonExistentTmp := filepath.Join(tempDir, "does_not_exist.tmp")
-	err = replaceFileWithBackup(nonExistentTmp, targetFile, tempDir)
+	err = state.CommitFileWithBackup(nonExistentTmp, targetFile, "")
 	if err == nil {
 		t.Fatal("expected error when replacing with non-existent tmpPath, got nil")
 	}
@@ -514,7 +514,7 @@ func TestWorker_PageReplacement_PreservesExistingOnFailure(t *testing.T) {
 		t.Fatalf("failed writing valid tmp: %v", err)
 	}
 
-	if err := replaceFileWithBackup(validTmp, targetFile, tempDir); err != nil {
+	if err := state.CommitFileWithBackup(validTmp, targetFile, ""); err != nil {
 		t.Fatalf("expected successful replacement, got: %v", err)
 	}
 

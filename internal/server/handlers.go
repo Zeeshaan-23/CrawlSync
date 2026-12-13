@@ -369,55 +369,32 @@ func (h *apiHandler) handleCrawlStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// POST /api/crawl/pause
-func (h *apiHandler) handleCrawlPause(w http.ResponseWriter, r *http.Request) {
-	if err := h.service.PauseCrawl(); err != nil {
+func (h *apiHandler) handleLifecycleAction(w http.ResponseWriter, fn func() error, msg string) {
+	if err := fn(); err != nil {
 		h.mapServiceError(w, err)
 		return
 	}
-
 	st := h.service.GetStatus()
-	resp := ControlActionResponseDTO{
+	writeJSON(w, http.StatusOK, ControlActionResponseDTO{
 		State:     string(st.State),
 		SessionID: st.SessionID,
-		Message:   "Crawl session paused",
-	}
+		Message:   msg,
+	})
+}
 
-	writeJSON(w, http.StatusOK, resp)
+// POST /api/crawl/pause
+func (h *apiHandler) handleCrawlPause(w http.ResponseWriter, r *http.Request) {
+	h.handleLifecycleAction(w, h.service.PauseCrawl, "Crawl session paused")
 }
 
 // POST /api/crawl/resume
 func (h *apiHandler) handleCrawlResume(w http.ResponseWriter, r *http.Request) {
-	if err := h.service.ResumeCrawl(); err != nil {
-		h.mapServiceError(w, err)
-		return
-	}
-
-	st := h.service.GetStatus()
-	resp := ControlActionResponseDTO{
-		State:     string(st.State),
-		SessionID: st.SessionID,
-		Message:   "Crawl session resumed",
-	}
-
-	writeJSON(w, http.StatusOK, resp)
+	h.handleLifecycleAction(w, h.service.ResumeCrawl, "Crawl session resumed")
 }
 
 // POST /api/crawl/stop
 func (h *apiHandler) handleCrawlStop(w http.ResponseWriter, r *http.Request) {
-	if err := h.service.StopCrawl(); err != nil {
-		h.mapServiceError(w, err)
-		return
-	}
-
-	st := h.service.GetStatus()
-	resp := ControlActionResponseDTO{
-		State:     string(st.State),
-		SessionID: st.SessionID,
-		Message:   "Crawl session stopped",
-	}
-
-	writeJSON(w, http.StatusOK, resp)
+	h.handleLifecycleAction(w, h.service.StopCrawl, "Crawl session stopped")
 }
 
 // POST /api/crawl/checkpoint

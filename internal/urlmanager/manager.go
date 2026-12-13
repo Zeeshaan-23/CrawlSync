@@ -265,24 +265,6 @@ func (m *Manager) Snapshot() Snapshot {
 	}
 }
 
-// ResetInProgressToPending resets all in_progress URLs back to pending.
-// Used during crash recovery so interrupted downloads get retried safely.
-func (m *Manager) ResetInProgressToPending() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	count := 0
-	now := time.Now()
-	for _, item := range m.urls {
-		if item.Status == StatusInProgress {
-			item.Status = StatusPending
-			item.UpdatedAt = now
-			count++
-		}
-	}
-	return count
-}
-
 // GetAllItems returns a snapshot of all URLs (safe copy).
 func (m *Manager) GetAllItems() []URLItem {
 	m.mu.RLock()
@@ -295,7 +277,45 @@ func (m *Manager) GetAllItems() []URLItem {
 	return result
 }
 
-// RestoreOptions configures the restoration policy when recovering from a checkpoint.
+// ValidateSavedPath verifies that savedPath resides strictly inside storageDir without
+// directory traversal or symlink escapes, returning the normalized absolute file path.
+func ValidateSavedPath(storageDir, savedPath string) (string, error) {
+	if savedPath == "" {
+		return "", fmt.Errorf("security violation: empty SavedPath")
+	}
+	normalizedSaved := filepath.FromSlash(strings.ReplaceAll(savedPath, "\\", "/"))
+	absStorage, err1 := filepath.Abs(storageDir)
+	absSaved, err2 := filepath.Abs(normalizedSaved)
+	if err1 != nil || err2 != nil {
+		return "", fmt.Errorf("failed resolving storage paths for %q", savedPath)
+	}
+
+	rel, errRel := filepath.Rel(absStorage, absSaved)
+	if errRel != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("security violation: SavedPath %q points outside storage directory %q", savedPath, storageDir)
+	}
+	if filepath.Dir(absSaved) != absStorage {
+		return "", fmt.Errorf("security violation: SavedPath %q is not in storage directory %q", savedPath, storageDir)
+	}
+
+	realStorage, errS := filepath.EvalSymlinks(absStorage)
+	if errS != nil {
+		realStorage = absStorage
+	}
+	if realDir, errD := filepath.EvalSymlinks(filepath.Dir(absSaved)); errD == nil {
+		relDir, errDirRel := filepath.Rel(realStorage, realDir)
+		if errDirRel != nil || strings.HasPrefix(relDir, "..") || filepath.IsAbs(relDir) {
+			return "", fmt.Errorf("security violation: SavedPath directory %q resolves outside storage directory (target %q)", filepath.Dir(absSaved), realDir)
+		}
+	}
+	if realTarget, errSym := filepath.EvalSymlinks(absSaved); errSym == nil {
+		relTarget, errTarget := filepath.Rel(realStorage, realTarget)
+		if errTarget != nil || strings.HasPrefix(relTarget, "..") || filepath.IsAbs(relTarget) {
+			return "", fmt.Errorf("security violation: SavedPath symlink %q resolves outside storage directory (target %q)", savedPath, realTarget)
+		}
+	}
+	return absSaved, nil
+}
 type RestoreOptions struct {
 	StorageDir  string
 	RetryFailed bool
@@ -333,38 +353,14 @@ func (m *Manager) Restore(records []URLItem, opts RestoreOptions) error {
 			// Ensure HTML page file actually exists on storage media and cannot escape via symlink
 			demote := false
 			if opts.StorageDir != "" {
-				if item.SavedPath == "" {
+				absSaved, pathErr := ValidateSavedPath(opts.StorageDir, item.SavedPath)
+				if pathErr != nil {
+					if strings.Contains(pathErr.Error(), "symlink") {
+						log.Printf("[URLManager SECURITY] %v; demoting to pending", pathErr)
+					}
 					demote = true
-				} else {
-					normalizedSaved := filepath.FromSlash(strings.ReplaceAll(item.SavedPath, "\\", "/"))
-					absStorage, err1 := filepath.Abs(opts.StorageDir)
-					absSaved, err2 := filepath.Abs(normalizedSaved)
-					if err1 != nil || err2 != nil {
-						demote = true
-					} else {
-						rel, errRel := filepath.Rel(absStorage, absSaved)
-						if errRel != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) || filepath.Dir(absSaved) != absStorage {
-							demote = true
-						} else {
-							realStorage, errS := filepath.EvalSymlinks(absStorage)
-							if errS != nil {
-								realStorage = absStorage
-							}
-							if realSaved, errSym := filepath.EvalSymlinks(absSaved); errSym == nil {
-								relTarget, errTarget := filepath.Rel(realStorage, realSaved)
-								if errTarget != nil || strings.HasPrefix(relTarget, "..") || filepath.IsAbs(relTarget) {
-									log.Printf("[URLManager SECURITY] SavedPath symlink %s escapes storage dir; demoting to pending", item.SavedPath)
-									demote = true
-								}
-							}
-						}
-					}
-					if !demote {
-						fi, err := os.Stat(absSaved)
-						if err != nil || fi.Size() == 0 {
-							demote = true
-						}
-					}
+				} else if fi, err := os.Stat(absSaved); err != nil || fi.Size() == 0 {
+					demote = true
 				}
 			}
 

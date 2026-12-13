@@ -182,11 +182,6 @@ func (s *Server) ShutdownTimeout() time.Duration {
 	return s.cfg.ShutdownTimeout
 }
 
-// Service returns the underlying CrawlerService.
-func (s *Server) Service() *CrawlerService {
-	return s.service
-}
-
 // IsRunning reports whether the server is actively listening.
 func (s *Server) IsRunning() bool {
 	s.mu.Lock()
@@ -319,18 +314,4 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	log.Printf("[HTTP Server] Graceful shutdown completed")
 	return shutdownErr
-}
-
-// ListenAndServe starts the server and blocks until the server terminates or an error occurs.
-func (s *Server) ListenAndServe() error {
-	if err := s.Start(); err != nil {
-		return err
-	}
-
-	// Wait until running is set to false by Shutdown()
-	for s.IsRunning() {
-		time.Sleep(50 * time.Millisecond)
-	}
-
-	return nil
 }

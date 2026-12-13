@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -18,6 +17,7 @@ import (
 
 	"crawlsync/internal/fetcher"
 	"crawlsync/internal/parser"
+	"crawlsync/internal/state"
 )
 
 // WorkerState indicates the current operational phase of a worker goroutine.
@@ -241,10 +241,6 @@ func (wp *WorkerPool) savePageToDisk(pageURL string, body []byte) (string, error
 		storageDir = filepath.Join("data", "pages")
 	}
 
-	if err := os.MkdirAll(storageDir, 0755); err != nil {
-		return "", fmt.Errorf("failed to create storage directory: %w", err)
-	}
-
 	parsed, err := url.Parse(pageURL)
 	var slug string
 	if err == nil {
@@ -264,87 +260,13 @@ func (wp *WorkerPool) savePageToDisk(pageURL string, body []byte) (string, error
 
 	filename := fmt.Sprintf("%s_%s.html", slug, hashHex)
 	fullPath := filepath.Join(storageDir, filename)
-
-	// OS CONCEPT - ATOMIC FILE WRITING:
-	// Prevent partial/corrupted writes if interrupted during I/O.
-	// 1. Write content to a temporary file in the same directory.
-	// 2. Explicitly flush disk buffers to storage media via Sync().
-	// 3. Atomically rename the temporary file to its final destination.
 	tmpPattern := fmt.Sprintf("%s_%s-*.tmp", slug, hashHex)
-	tmpFile, err := os.CreateTemp(storageDir, tmpPattern)
-	if err != nil {
-		return "", fmt.Errorf("failed creating temp file for page: %w", err)
-	}
-	tmpPath := tmpFile.Name()
 
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if _, err := tmpFile.Write(body); err != nil {
-		_ = tmpFile.Close()
-		return "", fmt.Errorf("write error for %s: %w", tmpPath, err)
+	if err := state.WriteAtomic(storageDir, fullPath, "", tmpPattern, body); err != nil {
+		return "", fmt.Errorf("atomic page write failed for %s: %w", fullPath, err)
 	}
 
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return "", fmt.Errorf("sync error for %s: %w", tmpPath, err)
-	}
-
-	if err := tmpFile.Close(); err != nil {
-		return "", fmt.Errorf("close error for %s: %w", tmpPath, err)
-	}
-
-	// Commit atomically: preserve existing destination if commit fails
-	if err := replaceFileWithBackup(tmpPath, fullPath, storageDir); err != nil {
-		return "", fmt.Errorf("atomic replacement failed for %s: %w", fullPath, err)
-	}
-
-	committed = true
 	return fullPath, nil
-}
-
-// replaceFileWithBackup atomically replaces targetPath with tmpPath.
-// If targetPath already exists, it is backed up to a temporary file in dir.
-// If renaming tmpPath to targetPath fails, targetPath is restored from the backup to preserve existing data.
-func replaceFileWithBackup(tmpPath, targetPath, dir string) error {
-	targetExists := false
-	if _, err := os.Stat(targetPath); err == nil {
-		targetExists = true
-	}
-
-	var bakPath string
-	if targetExists {
-		bakPattern := fmt.Sprintf("replace-bak-%d-*.tmp", time.Now().UnixNano())
-		bakFile, err := os.CreateTemp(dir, bakPattern)
-		if err != nil {
-			return fmt.Errorf("failed creating backup file: %w", err)
-		}
-		bakPath = bakFile.Name()
-		_ = bakFile.Close()
-		_ = os.Remove(bakPath) // Free the filename for rename
-
-		if err := os.Rename(targetPath, bakPath); err != nil {
-			return fmt.Errorf("failed backing up existing file %s: %w", targetPath, err)
-		}
-	}
-
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		// Rollback: restore original file from backup if it existed
-		if targetExists {
-			_ = os.Rename(bakPath, targetPath)
-		}
-		return fmt.Errorf("failed committing new file %s: %w", targetPath, err)
-	}
-
-	// Success: clean up temporary backup file
-	if targetExists {
-		_ = os.Remove(bakPath)
-	}
-	return nil
 }
 
 // IsInterruptedError checks whether an error is caused by context cancellation or deadline expiration.

@@ -110,22 +110,31 @@ func (cm *CheckpointManager) Save(sessionID string, cfg CheckpointConfig, snap u
 		return nil, fmt.Errorf("json serialization failed: %w", err)
 	}
 
-	if err := os.MkdirAll(cm.dir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create checkpoint directory: %w", err)
-	}
-
 	targetPath := filepath.Join(cm.dir, CheckpointFileName)
 	backupPath := filepath.Join(cm.dir, BackupFileName)
-
-	// Create temporary file in the same directory (required for atomic filesystem rename across drives)
 	tmpPattern := fmt.Sprintf("checkpoint-%d-*.tmp", time.Now().UnixNano())
-	tmpFile, err := os.CreateTemp(cm.dir, tmpPattern)
+
+	if err := WriteAtomic(cm.dir, targetPath, backupPath, tmpPattern, data); err != nil {
+		return nil, fmt.Errorf("atomic checkpoint write failed: %w", err)
+	}
+
+	return cp, nil
+}
+
+// WriteAtomic writes data to a temporary file inside dir, flushes it with Sync(),
+// and atomically moves it to targetPath while preserving an existing target via backupPath
+// (or a temporary rollback backup when backupPath is empty).
+func WriteAtomic(dir, targetPath, backupPath, tmpPattern string, data []byte) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("failed to create directory: %w", err)
+	}
+
+	tmpFile, err := os.CreateTemp(dir, tmpPattern)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create temporary checkpoint file: %w", err)
+		return fmt.Errorf("failed to create temporary file: %w", err)
 	}
 	tmpPath := tmpFile.Name()
 
-	// Guarantee temporary file cleanup if any step fails before commit
 	committed := false
 	defer func() {
 		if !committed {
@@ -133,34 +142,33 @@ func (cm *CheckpointManager) Save(sessionID string, cfg CheckpointConfig, snap u
 		}
 	}()
 
-	// Write complete JSON payload
 	if _, err := tmpFile.Write(data); err != nil {
 		_ = tmpFile.Close()
-		return nil, fmt.Errorf("failed writing checkpoint data: %w", err)
+		return fmt.Errorf("failed writing data: %w", err)
 	}
 
 	// OS CONCEPT - FILESYSTEM FLUSH / DURABILITY:
 	// Flush OS disk cache to storage media before closing to prevent zero-length files on power loss.
 	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
-		return nil, fmt.Errorf("failed to sync checkpoint file: %w", err)
+		return fmt.Errorf("failed to sync file: %w", err)
 	}
 
 	if err := tmpFile.Close(); err != nil {
-		return nil, fmt.Errorf("failed to close temporary checkpoint file: %w", err)
+		return fmt.Errorf("failed to close temporary file: %w", err)
 	}
 
-	// Commit atomically with Windows compatibility and backup preservation
-	if err := cm.commitFile(tmpPath, targetPath, backupPath); err != nil {
-		return nil, fmt.Errorf("atomic checkpoint replacement failed: %w", err)
+	if err := CommitFileWithBackup(tmpPath, targetPath, backupPath); err != nil {
+		return fmt.Errorf("atomic file replacement failed: %w", err)
 	}
 
 	committed = true
-	return cp, nil
+	return nil
 }
 
-// commitFile handles atomic replacement across Windows and POSIX while maintaining a backup.
-func (cm *CheckpointManager) commitFile(tmpPath, targetPath, backupPath string) error {
+// CommitFileWithBackup atomically replaces targetPath with tmpPath while preserving any existing target.
+// When backupPath is empty, a temporary rollback backup is used and removed upon success.
+func CommitFileWithBackup(tmpPath, targetPath, backupPath string) error {
 	return commitFileWithRename(tmpPath, targetPath, backupPath, os.Rename)
 }
 
@@ -170,10 +178,19 @@ func commitFileWithRename(tmpPath, targetPath, backupPath string, rename func(st
 		targetExists = true
 	}
 
+	ephemeralBackup := (backupPath == "")
 	var staleBackupPath string
 	if targetExists {
-		// Preserve any existing backup until targetPath -> backupPath succeeds
-		if _, err := os.Stat(backupPath); err == nil {
+		if ephemeralBackup {
+			tmpBak, errBak := os.CreateTemp(filepath.Dir(targetPath), "replace-bak-*.tmp")
+			if errBak != nil {
+				return fmt.Errorf("failed creating backup file: %w", errBak)
+			}
+			backupPath = tmpBak.Name()
+			_ = tmpBak.Close()
+			_ = os.Remove(backupPath)
+		} else if _, err := os.Stat(backupPath); err == nil {
+			// Preserve any existing persistent backup until targetPath -> backupPath succeeds
 			staleFile, errTmp := os.CreateTemp(filepath.Dir(backupPath), "checkpoint-prev-*.tmp")
 			if errTmp != nil {
 				return fmt.Errorf("failed staging previous backup: %w", errTmp)
@@ -186,28 +203,27 @@ func commitFileWithRename(tmpPath, targetPath, backupPath string, rename func(st
 			}
 		}
 
-		// Rotate existing checkpoint to backup
 		if err := rename(targetPath, backupPath); err != nil {
 			if staleBackupPath != "" {
 				_ = rename(staleBackupPath, backupPath)
 			}
-			return fmt.Errorf("failed to rotate existing checkpoint to backup: %w", err)
+			return fmt.Errorf("failed to rotate existing file to backup: %w", err)
 		}
 	}
 
-	// Move new temporary checkpoint into place
 	if err := rename(tmpPath, targetPath); err != nil {
-		// Attempt rollback if rename failed and backup exists
 		if targetExists {
 			_ = rename(backupPath, targetPath)
 			if staleBackupPath != "" {
 				_ = rename(staleBackupPath, backupPath)
 			}
 		}
-		return fmt.Errorf("failed to rename tmp file to checkpoint: %w", err)
+		return fmt.Errorf("failed to rename tmp file to target: %w", err)
 	}
 
-	if staleBackupPath != "" {
+	if ephemeralBackup && targetExists {
+		_ = os.Remove(backupPath)
+	} else if staleBackupPath != "" {
 		_ = os.Remove(staleBackupPath)
 	}
 	return nil
@@ -264,10 +280,5 @@ func (cm *CheckpointManager) SetSaveCount(seq int64) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	cm.saveCount = seq
-}
-
-// GetDirectory returns the configured checkpoint directory.
-func (cm *CheckpointManager) GetDirectory() string {
-	return cm.dir
 }
 

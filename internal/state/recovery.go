@@ -195,38 +195,8 @@ func ValidateForRecovery(cp *Checkpoint, opts RecoveryValidationOptions) error {
 			targetStorageDir = cp.Config.StorageDir
 		}
 		if item.Status == urlmanager.StatusCompleted && item.SavedPath != "" && targetStorageDir != "" {
-			// Normalize separators so Windows backslashes (\) are normalized on all platforms
-			normalizedSaved := filepath.FromSlash(strings.ReplaceAll(item.SavedPath, "\\", "/"))
-			absStorage, err1 := filepath.Abs(targetStorageDir)
-			absSaved, err2 := filepath.Abs(normalizedSaved)
-			if err1 != nil || err2 != nil {
-				return fmt.Errorf("failed resolving storage paths for URL %q", norm)
-			}
-
-			rel, err3 := filepath.Rel(absStorage, absSaved)
-			if err3 != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-				return fmt.Errorf("security violation: SavedPath %q points outside storage directory %q", item.SavedPath, targetStorageDir)
-			}
-			if filepath.Dir(absSaved) != absStorage {
-				return fmt.Errorf("security violation: SavedPath %q is not in storage directory %q", item.SavedPath, targetStorageDir)
-			}
-
-			// Symlink escape protection: ensure symlink targets do not escape storage directory
-			realStorage, errS := filepath.EvalSymlinks(absStorage)
-			if errS != nil {
-				realStorage = absStorage
-			}
-			if realDir, errD := filepath.EvalSymlinks(filepath.Dir(absSaved)); errD == nil {
-				relDir, errRel := filepath.Rel(realStorage, realDir)
-				if errRel != nil || strings.HasPrefix(relDir, "..") || filepath.IsAbs(relDir) {
-					return fmt.Errorf("security violation: SavedPath directory %q resolves outside storage directory (points to %q)", filepath.Dir(absSaved), realDir)
-				}
-			}
-			if realTarget, errSym := filepath.EvalSymlinks(absSaved); errSym == nil {
-				relTarget, errRel := filepath.Rel(realStorage, realTarget)
-				if errRel != nil || strings.HasPrefix(relTarget, "..") || filepath.IsAbs(relTarget) {
-					return fmt.Errorf("security violation: SavedPath symlink %q resolves outside storage directory (target %q)", item.SavedPath, realTarget)
-				}
+			if _, pathErr := urlmanager.ValidateSavedPath(targetStorageDir, item.SavedPath); pathErr != nil {
+				return fmt.Errorf("for URL %q: %w", norm, pathErr)
 			}
 		}
 	}

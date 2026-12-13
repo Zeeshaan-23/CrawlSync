@@ -69,22 +69,6 @@ type Config struct {
 	IsResumed          bool          // Indicates this is a resumed crawl session
 }
 
-// DefaultConfig provides sensible defaults for an academic crawling session.
-func DefaultConfig(startURL string) Config {
-	return Config{
-		StartURL:           startURL,
-		WorkerCount:        5,
-		MaxPages:           50,
-		MaxDepth:           3,
-		RequestTimeout:     10 * time.Second,
-		StorageDir:         filepath.Join("data", "pages"),
-		CheckpointDir:      filepath.Join("data", "checkpoints"),
-		CheckpointInterval: 30 * time.Second,
-		SameDomainOnly:     true,
-		AllowLocal:         false,
-	}
-}
-
 // Controller coordinates the crawling session, acts as the single scheduler,
 // manages the worker pool, triggers periodic checkpoints, handles runtime pause/resume,
 // and detects crawl completion.
@@ -407,65 +391,33 @@ Finished:
 // Pause pauses job dispatch without cancelling active workers or dropping state.
 // Idempotent: safe to call repeatedly or when stopped.
 func (c *Controller) Pause() error {
-	c.stateMu.RLock()
-	st := c.state
-	c.stateMu.RUnlock()
-
-	if st == StateStopped {
-		return nil // Harmless no-op
-	}
-	if st == StatePaused {
-		return nil // Already paused (idempotent)
-	}
-	if st == StateReady {
-		c.stateMu.Lock()
-		c.state = StatePaused
-		c.stateMu.Unlock()
-		return nil
-	}
-
-	ack := make(chan struct{}, 1)
-	req := controlRequest{
-		cmd:     cmdPause,
-		ackChan: ack,
-	}
-
-	select {
-	case c.controlChan <- req:
-		select {
-		case <-ack:
-			return nil
-		case <-c.doneChan:
-			return nil
-		}
-	case <-c.doneChan:
-		return nil
-	}
+	return c.transitionControl(StatePaused, cmdPause)
 }
 
 // Resume unpauses job dispatch.
 // Idempotent: safe to call repeatedly or when stopped.
 func (c *Controller) Resume() error {
+	return c.transitionControl(StateRunning, cmdResume)
+}
+
+func (c *Controller) transitionControl(target ControllerState, cmd controlCmd) error {
 	c.stateMu.RLock()
 	st := c.state
 	c.stateMu.RUnlock()
 
-	if st == StateStopped {
-		return nil // Harmless no-op
-	}
-	if st == StateRunning {
-		return nil // Already running (idempotent)
+	if st == StateStopped || st == target {
+		return nil
 	}
 	if st == StateReady {
 		c.stateMu.Lock()
-		c.state = StateRunning
+		c.state = target
 		c.stateMu.Unlock()
 		return nil
 	}
 
 	ack := make(chan struct{}, 1)
 	req := controlRequest{
-		cmd:     cmdResume,
+		cmd:     cmd,
 		ackChan: ack,
 	}
 

@@ -47,23 +47,23 @@ type ServiceOptions struct {
 	AllowLocal                bool // Operator-controlled: controls access to localhost/private networks (SSRF defense)
 }
 
-// StartCrawlRequest contains client parameters to start or resume a crawl.
-// Note: AllowLocal is deliberately omitted to prevent client-side SSRF bypass.
+// StartCrawlRequest contains internal/service parameters to start or resume a crawl.
+// HTTP handlers bind only StartCrawlRequestDTO (which excludes filesystem directories and AllowLocal).
 type StartCrawlRequest struct {
-	URL                string        `json:"url"`
-	Workers            int           `json:"workers,omitempty"`
-	MaxPages           int           `json:"max_pages,omitempty"`
-	MaxDepth           int           `json:"max_depth,omitempty"`
-	TimeoutSeconds     int           `json:"timeout_seconds,omitempty"`
-	SameDomain         *bool         `json:"same_domain,omitempty"` // Defaults to true if nil
-	StorageDir         string        `json:"storage_dir,omitempty"`
-	CheckpointDir      string        `json:"checkpoint_dir,omitempty"`
-	CheckpointInterval time.Duration `json:"checkpoint_interval,omitempty"`
+	URL                string
+	Workers            int
+	MaxPages           int
+	MaxDepth           int
+	TimeoutSeconds     int
+	SameDomain         *bool // Defaults to true if nil
+	StorageDir         string
+	CheckpointDir      string
+	CheckpointInterval time.Duration
 
 	// Resumption options
-	Resume       bool `json:"resume,omitempty"`
-	RetryFailed  bool `json:"retry_failed,omitempty"`
-	PauseOnStart bool `json:"pause_on_start,omitempty"`
+	Resume       bool
+	RetryFailed  bool
+	PauseOnStart bool
 }
 
 // CrawlStatusInfo encapsulates point-in-time status metadata for the active or most recent session.
@@ -129,11 +129,6 @@ func NewCrawlerService(opts ServiceOptions) *CrawlerService {
 		options: opts,
 		state:   StateIdle,
 	}
-}
-
-// Options returns a copy of the service operator configuration.
-func (s *CrawlerService) Options() ServiceOptions {
-	return s.options
 }
 
 // StartCrawl initiates a new crawl session or resumes from a checkpoint.
