@@ -18,12 +18,13 @@ Correct, race-free, crash-recoverable URL scheduling and crawling—first as a p
 - ✓ **CORE-04**: Atomic checkpoint serialization (`.tmp` + `fsync` + `os.Rename` with `.prev.json` backup) and recovery validation — existing (`internal/state/`)
 - ✓ **CORE-05**: Dial-time SSRF protection, 5 MB body cap, and streaming HTML link extraction — existing (`internal/fetcher/`, `internal/parser/`)
 - ✓ **CORE-06**: REST API and embedded vanilla JS monitoring dashboard (`-serve`) — existing (`internal/server/`, `web/`)
+- ✓ **FETCH-01..03**: HTTP status classification (`2xx` vs permanent `4xx` vs retryable `429`/`5xx`), `Proxy: nil` when `!AllowLocal`, DNS-resolved + `SameDomainOnly` `CheckRedirect`, portless IPv6 recovery fix — Phase 1 (`56254fb`)
+- ✓ **POLITE-01..02**: RFC 9309 `RobotsCache` (`temoto/robotstxt`, `singleflight`, 1,024-host LRU, `24h`/`5m` TTL, `500 KiB` cap, SSRF transport & 5-hop cross-host `newCheckRedirect`), `30s`-capped `Crawl-delay`, `RespectRobots *bool`, `-ignore-robots`, `robots_blocked` stats/DTOs — Phase 2 (verified, uncommitted)
 
 ### Active
 
-- [ ] **POLITE-01**: `robots.txt` fetching, caching, `Disallow` path matching, and `Crawl-delay` enforcement (`internal/fetcher/robots.go` per `PROJECT_CONTEXT.md`)
-- [ ] **POLITE-02**: Per-domain rate limiting so concurrent workers do not hammer a single host
-- [ ] **POLITE-03**: HTTP status code classification (distinguishing 2xx success from 4xx/5xx errors) and transient retry with exponential backoff (`429`, `503`, timeouts)
+- [ ] **SCHED-01..03**: Per-domain rate limiting (`HostFrontier`, token-bucket pacing, checkpointed jittered retry/backoff)
+- [ ] **PREP-01..02**: Storage decoupling (`Frontier`, `URLStore`, `SessionStore`) and hash-sharded HTML storage
 - [ ] **DIST-01**: Distributed crawling architecture (architecture to be decided during distributed phase discussion after single-node completion)
 
 ### Out of Scope
@@ -33,18 +34,16 @@ Correct, race-free, crash-recoverable URL scheduling and crawling—first as a p
 
 ## Context
 
-- **Brownfield Codebase:** Mapped in `.planning/codebase/` (15 Go test files, 160 test executions passing under `-race`, 48-run benchmark suite completed).
-- **Single-Node Gaps Identified (`.planning/codebase/CONCERNS.md`):**
-  - `robots.txt` compliance and per-domain rate limiting/retry are missing despite being specified in `PROJECT_CONTEXT.md`.
-  - `Fetcher.Fetch` currently marks HTTP 4xx/5xx responses with HTML bodies as `completed` instead of failing/retrying.
-  - Known edge-case bugs/tech debt exist around IPv6 recovery SSRF parsing, `MaxDepth == 0`, `<base href>`, `www.` mismatch, `O(N)` `GetStats()`, and single-session `CrawlerService` state.
-- **Distributed Endeavour:** User wants to complete the single-node politeness & resilience implementation properly first, then research and design the distributed crawling architecture.
+- **Brownfield Codebase:** Phase 1 & Phase 2 single-node hardening complete (`FETCH-01..03`, `POLITE-01..02`, audit cleanups, `MaxDepth` 0/-1, matte graphite dashboard UI, automated `scripts/ci.ps1` + GitHub Actions CI passing under `-race`).
+- **Remaining Single-Node Work (Phase 3–4):** Per-domain rate limiting & retry/backoff (`HostFrontier`) and storage interface extraction / sharding before distributed crawling.
+- **Deferred Performance & Polishing (`v2`):** `O(1)` incremental `GetStats()`, async background checkpoint writer, `<base href>` / `www.` alignment, multi-session history, and optional auth.
+- **Distributed Endeavour:** Complete single-node politeness & resilience first (Phase 3–4), then design and build distributed coordination (Phase 5).
 - **Downstream Phase 6 Target:** Any-Site $\to$ Markdown + Images ZIP export web app (SQLite/PostgreSQL metadata + local disk or S3/R2 blob storage), so Phases 2–5 should preserve path-agnostic politeness, clean `SessionStore`/`URLStore` seams, and safe-by-default crawling.
 
 ## Constraints
 
 - **Git Workflow**: Manual commits only — do NOT run `git commit` without explicit user approval.
-- **Language & Runtime**: Go (`go 1.27.3` / `1.22+` compatible) with minimal dependencies (`golang.org/x/net` for HTML tokenization; stdlib preferred for single-node core).
+- **Language & Runtime**: Go (`go 1.27.3` / `1.22+` compatible) with minimal dependencies (`golang.org/x/net`, `github.com/temoto/robotstxt`, `golang.org/x/sync/singleflight`; stdlib preferred elsewhere).
 - **Correctness**: All concurrency changes must pass `go test -count=1 -race ./...` with zero data races.
 
 ## Key Decisions
@@ -73,4 +72,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-12-12 after initialization*
+*Last updated: 2026-12-14 after Phase 2 verification*

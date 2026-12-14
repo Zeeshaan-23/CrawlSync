@@ -13,7 +13,7 @@ CrawlSync transitions from a race-free single-node OS prototype into a productio
 Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 1: Fetcher Correctness & SSRF Hardening** - Classify HTTP status codes accurately and close proxy, redirect, and IPv6 recovery SSRF gaps
-- [ ] **Phase 2: RFC 9309 robots.txt Compliance** - Fetch, cache, and enforce per-host `robots.txt` Allow/Disallow rules and `Crawl-delay` directives
+- [x] **Phase 2: RFC 9309 robots.txt Compliance** - Fetch, cache, and enforce per-host `robots.txt` Allow/Disallow rules and `Crawl-delay` directives (completed 2026-12-14)
 - [ ] **Phase 3: Per-Domain Rate Limiting & Retry/Backoff Scheduler** - Replace flat job queues with a non-blocking `HostFrontier` for per-domain pacing and checkpointed retries
 - [ ] **Phase 4: Distributed Interfaces & Storage Decoupling** - Extract `Frontier`, `URLStore`, and `SessionStore` interfaces and shard downloaded HTML storage by hash prefix
 - [ ] **Phase 5: Distributed Crawling Architecture** - Scale out to a host-partitioned Coordinator and stateless Worker topology with leases and cluster observability
@@ -42,23 +42,23 @@ Plans:
   1. Concurrent workers targeting the same host coalesce `/robots.txt` requests via `singleflight`, reusing `Fetcher`'s SSRF-safe transport, 500 KiB body cap, and 24-hour bounded LRU cache.
   2. Crawler enforces `Allow`/`Disallow` path matching per RFC 9309, treating `4xx` `/robots.txt` responses as allow-all and `5xx`/timeouts as fail-closed temporary disallow.
   3. Crawler extracts and caps `Crawl-delay` directives per host and surfaces `robots.txt`-blocked URLs in crawl stats and results.
-**Plans**: 5 plans
+**Plans**: 5/5 plans complete
 
 Plans:
 **Wave 1**
-- [ ] 02-01-PLAN.md — Go dependencies, Fetcher SSRF transport/redirect sharing, and RFC 9309 `RobotsCache` (`POLITE-01`, `POLITE-02`)
+- [x] 02-01-PLAN.md — Go dependencies, Fetcher SSRF transport/redirect sharing, and RFC 9309 `RobotsCache` (`POLITE-01`, `POLITE-02`)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 02-02-PLAN.md — `URLManager.Stats.RobotsBlocked` accounting and v1-compatible `CheckpointConfig.RespectRobots` (`POLITE-02`)
+- [x] 02-02-PLAN.md — `URLManager.Stats.RobotsBlocked` accounting and v1-compatible `CheckpointConfig.RespectRobots` (`POLITE-02`)
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 02-03-PLAN.md — `WorkerPool` pre-fetch `RobotsCache.Check` enforcement, `CrawlDelay` propagation, and `Controller` lifecycle/checkpoint wiring (`POLITE-01`, `POLITE-02`)
+- [x] 02-03-PLAN.md — `WorkerPool` pre-fetch `RobotsCache.Check` enforcement, `CrawlDelay` propagation, and `Controller` lifecycle/checkpoint wiring (`POLITE-01`, `POLITE-02`)
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 02-04-PLAN.md — Server DTOs (`respect_robots`, `robots_blocked`), `CrawlerService` resolution/resume persistence, and HTTP API tests (`POLITE-02`)
+- [x] 02-04-PLAN.md — Server DTOs (`respect_robots`, `robots_blocked`), `CrawlerService` resolution/resume persistence, and HTTP API tests (`POLITE-02`)
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 02-05-PLAN.md — CLI `-ignore-robots` flag, mock-site `/robots.txt` + `/robots-blocked.html` routes, and E2E CI verification (`POLITE-01`, `POLITE-02`)
+- [x] 02-05-PLAN.md — CLI `-ignore-robots` flag, mock-site `/robots.txt` + `/robots-blocked.html` routes, and E2E CI verification (`POLITE-01`, `POLITE-02`)
 
 ### Phase 3: Per-Domain Rate Limiting & Retry/Backoff Scheduler
 **Goal**: Concurrent workers pace requests per domain without blocking unrelated hosts or `Pause()`/`Stop()` controls, and transient failures retry reliably across runs and checkpoints.
@@ -99,7 +99,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Fetcher Correctness & SSRF Hardening | 0/TBD | Not started | - |
-| 2. RFC 9309 robots.txt Compliance | 0/TBD | Not started | - |
+| 2. RFC 9309 robots.txt Compliance | 5/5 | Complete    | 2026-12-14 |
 | 3. Per-Domain Rate Limiting & Retry/Backoff Scheduler | 0/TBD | Not started | - |
 | 4. Distributed Interfaces & Storage Decoupling | 0/TBD | Not started | - |
 | 5. Distributed Crawling Architecture | 0/TBD | Not started | - |

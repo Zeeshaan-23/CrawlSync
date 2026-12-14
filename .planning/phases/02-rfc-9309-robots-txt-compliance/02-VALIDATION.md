@@ -3,7 +3,7 @@ phase: "02"
 slug: "rfc-9309-robots-txt-compliance"
 status: ready
 nyquist_compliant: true
-wave_0_complete: false
+wave_0_complete: true
 created: "2026-12-13"
 ---
 
@@ -38,17 +38,17 @@ created: "2026-12-13"
 
 | Task ID | Plan | Wave | Requirement | Threat Ref | Secure Behavior | Test Type | Automated Command | File Exists | Status |
 |---------|------|------|-------------|------------|-----------------|-----------|-------------------|-------------|--------|
-| 02-01-01 | 01 | 1 | POLITE-01 | T-02-01 / T-02-03 / T-02-SC | `RobotsCache` tracer coalesces concurrent host fetches via `singleflight`, extracts/caps `CrawlDelay` (`<= 30s`), shares `Fetcher.Transport()` & `newCheckRedirect` | unit (`-race`) | `go test -count=1 -race ./internal/fetcher -run "TestFetcher_\|TestRobotsCache_Tracer\|TestRobotsCache_Singleflight"` | ❌ W0 | ⬜ pending |
-| 02-01-02 | 01 | 1 | POLITE-01, POLITE-02 | T-02-01 / T-02-02 / T-02-03 | `RobotsCache` enforces `500 KiB` newline-trimmed cap, `1,024`-host LRU, `24h`/`5m` TTL, 5-hop SSRF redirects, RFC 9309 status/path rules, and `CrawlDelay` clamping | unit (`-race`) | `go test -count=1 -race ./internal/fetcher` | ❌ W0 | ⬜ pending |
-| 02-02-01 | 02 | 2 | POLITE-02 | T-02-05 | `URLManager` tracks `RobotsBlocked` under `StatusFailed` (`"robots.txt disallowed"`) consistently across `GetStats()`, `Snapshot()`, and `Restore(RetryFailed)` | unit (`-race`) | `go test -count=1 -race ./internal/urlmanager` | ✅ extend | ⬜ pending |
-| 02-02-02 | 02 | 2 | POLITE-02 | T-02-04 | `CheckpointConfig.RespectRobots` (`*bool`, `omitempty`) preserves legacy v1 default (`nil` -> `true`) and explicit `&false` across `Save` & `LoadWithFallback` | unit (`-race`) | `go test -count=1 -race ./internal/state` | ✅ extend | ⬜ pending |
-| 02-03-01 | 03 | 3 | POLITE-01, POLITE-02 | T-02-06 / T-02-07 | `WorkerPool.processJob` enforces `RobotsCache.Check` pre-fetch, propagates `CrawlDelay` without sleeping, preserves `context.Canceled`, and `Controller.Run` closes `RobotsCache` before `wg.Wait()` | unit (`-race`) | `go test -count=1 -race ./internal/controller -run "TestController_ActiveDownloadCancellation\|TestController_CompleteGraphCrawl"` | ✅ extend | ⬜ pending |
-| 02-03-02 | 03 | 3 | POLITE-01, POLITE-02 | T-02-06 / T-02-07 | Controller integration tests verify default disallow, `RespectRobots: false` opt-out, `5xx` fail-closed, `30s`-capped `CrawlDelay`, cancellation preservation, and `TestController_MaxPages_SeedOnly` | unit (`-race`) | `go test -count=1 -race ./internal/controller` | ✅ extend | ⬜ pending |
-| 02-04-01 | 04 | 4 | POLITE-02 | T-02-08 / T-02-09 | `StartCrawlRequestDTO`, `CrawlStatusResponseDTO`, `CrawlSessionResponseDTO`, `CrawlStatsResponseDTO`, and `CrawlerService` wire `respect_robots` and `robots_blocked` while keeping `allow_local` omitted | unit (`-race`) | `go test -count=1 -race ./internal/server -run "TestHandlers_SuccessfulResponses\|TestHandlers_MaxDepthZeroAndUnlimited\|TestService_ResumePreservesMaxDepthZeroAndUnlimited"` | ✅ extend | ⬜ pending |
-| 02-04-02 | 04 | 4 | POLITE-02 | T-02-08 / T-02-09 | Server HTTP & service tests verify default `respect_robots: true`, explicit `false` serialization + resume persistence, `robots_blocked` stats, and `allow_local` rejection (`400`) | unit (`-race`) | `go test -count=1 -race ./internal/server` | ✅ extend | ⬜ pending |
-| 02-05-01 | 05 | 5 | POLITE-02 | T-02-10 | CLI `-ignore-robots` flag wires `RespectRobots` across new, `-resume`, and `-serve` modes and prints `Robots Blocked:` summary | build+vet | `go test -count=1 -vet=all ./cmd/crawlsync` | ✅ extend | ⬜ pending |
-| 02-05-02 | 05 | 5 | POLITE-01 | T-02-SC | `testsite/server.py` serves dynamic `/robots.txt` and `/robots-blocked.html` while keeping 37 static HTML files intact | smoke | `python -c "import glob, http.client, subprocess, sys, time; assert len(glob.glob('testsite/*.html')) == 37; ..."` | ✅ extend | ⬜ pending |
-| 02-05-03 | 05 | 5 | POLITE-01, POLITE-02 | T-02-10 / T-02-SC | `scripts/run_e2e_mock.py` verifies default `/robots-blocked.html` blocking, `-ignore-robots` opt-out, 37-page/42-URL invariant, and full `scripts/ci.ps1 -StrictHttpErrors` pass | E2E + CI | `powershell -ExecutionPolicy Bypass -File scripts/ci.ps1 -StrictHttpErrors` | ✅ extend | ⬜ pending |
+| 02-01-01 | 01 | 1 | POLITE-01 | T-02-01 / T-02-03 / T-02-SC | `RobotsCache` tracer coalesces concurrent host fetches via `singleflight`, extracts/caps `CrawlDelay` (`<= 30s`), shares `Fetcher.Transport()` & `newCheckRedirect` | unit (`-race`) | `go test -count=1 -race ./internal/fetcher -run "TestFetcher_\|TestRobotsCache_Tracer\|TestRobotsCache_Singleflight"` | ✅ | ✅ green |
+| 02-01-02 | 01 | 1 | POLITE-01, POLITE-02 | T-02-01 / T-02-02 / T-02-03 | `RobotsCache` enforces `500 KiB` newline-trimmed cap, `1,024`-host LRU, `24h`/`5m` TTL, 5-hop SSRF redirects, RFC 9309 status/path rules, and `CrawlDelay` clamping | unit (`-race`) | `go test -count=1 -race ./internal/fetcher` | ✅ | ✅ green |
+| 02-02-01 | 02 | 2 | POLITE-02 | T-02-05 | `URLManager` tracks `RobotsBlocked` under `StatusFailed` (`"robots.txt disallowed"`) consistently across `GetStats()`, `Snapshot()`, and `Restore(RetryFailed)` | unit (`-race`) | `go test -count=1 -race ./internal/urlmanager` | ✅ | ✅ green |
+| 02-02-02 | 02 | 2 | POLITE-02 | T-02-04 | `CheckpointConfig.RespectRobots` (`*bool`, `omitempty`) preserves legacy v1 default (`nil` -> `true`) and explicit `&false` across `Save` & `LoadWithFallback` | unit (`-race`) | `go test -count=1 -race ./internal/state` | ✅ | ✅ green |
+| 02-03-01 | 03 | 3 | POLITE-01, POLITE-02 | T-02-06 / T-02-07 | `WorkerPool.processJob` enforces `RobotsCache.Check` pre-fetch, propagates `CrawlDelay` without sleeping, preserves `context.Canceled`, and `Controller.Run` closes `RobotsCache` before `wg.Wait()` | unit (`-race`) | `go test -count=1 -race ./internal/controller -run "TestController_ActiveDownloadCancellation\|TestController_CompleteGraphCrawl"` | ✅ | ✅ green |
+| 02-03-02 | 03 | 3 | POLITE-01, POLITE-02 | T-02-06 / T-02-07 | Controller integration tests verify default disallow, `RespectRobots: false` opt-out, `5xx` fail-closed, `30s`-capped `CrawlDelay`, cancellation preservation, and `TestController_MaxPages_SeedOnly` | unit (`-race`) | `go test -count=1 -race ./internal/controller` | ✅ | ✅ green |
+| 02-04-01 | 04 | 4 | POLITE-02 | T-02-08 / T-02-09 | `StartCrawlRequestDTO`, `CrawlStatusResponseDTO`, `CrawlSessionResponseDTO`, `CrawlStatsResponseDTO`, and `CrawlerService` wire `respect_robots` and `robots_blocked` while keeping `allow_local` omitted | unit (`-race`) | `go test -count=1 -race ./internal/server -run "TestHandlers_SuccessfulResponses\|TestHandlers_MaxDepthZeroAndUnlimited\|TestService_ResumePreservesMaxDepthZeroAndUnlimited"` | ✅ | ✅ green |
+| 02-04-02 | 04 | 4 | POLITE-02 | T-02-08 / T-02-09 | Server HTTP & service tests verify default `respect_robots: true`, explicit `false` serialization + resume persistence, `robots_blocked` stats, and `allow_local` rejection (`400`) | unit (`-race`) | `go test -count=1 -race ./internal/server` | ✅ | ✅ green |
+| 02-05-01 | 05 | 5 | POLITE-02 | T-02-10 | CLI `-ignore-robots` flag wires `RespectRobots` across new, `-resume`, and `-serve` modes and prints `Robots Blocked:` summary | build+vet | `go test -count=1 -vet=all ./cmd/crawlsync` | ✅ | ✅ green |
+| 02-05-02 | 05 | 5 | POLITE-01 | T-02-SC | `testsite/server.py` serves dynamic `/robots.txt` and `/robots-blocked.html` while keeping 37 static HTML files intact | smoke | `python -c "import glob, http.client, subprocess, sys, time; assert len(glob.glob('testsite/*.html')) == 37; ..."` | ✅ | ✅ green |
+| 02-05-03 | 05 | 5 | POLITE-01, POLITE-02 | T-02-10 / T-02-SC | `scripts/run_e2e_mock.py` verifies default `/robots-blocked.html` blocking, `-ignore-robots` opt-out, 37-page/42-URL invariant, and full `scripts/ci.ps1 -StrictHttpErrors` pass | E2E + CI | `powershell -ExecutionPolicy Bypass -File scripts/ci.ps1 -StrictHttpErrors` | ✅ | ✅ green |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -56,12 +56,12 @@ created: "2026-12-13"
 
 ## Wave 0 Requirements
 
-- [ ] `internal/fetcher/robots_test.go` — `singleflight`, TTL/negative TTL, bounded LRU, `500 KiB` cap, SSRF & 5-hop redirect guard, `4xx`/`5xx`/timeout/`ParseError`, `Crawl-delay` cap
-- [ ] `internal/urlmanager/manager_test.go` — `RobotsBlocked` count, `Snapshot` parity, `RetryFailed` reset
-- [ ] `internal/state/recovery_test.go` — v1 `nil` vs explicit `false` `RespectRobots` checkpoint recovery & `Stats.RobotsBlocked`
-- [ ] `internal/controller/controller_test.go` — `WorkerPool` pre-fetch blocking, `CrawlDelay` propagation, cancellation preservation (`Close()`), update `TestController_MaxPages_SeedOnly` for `RespectRobots` default
-- [ ] `internal/server/handlers_test.go` & `internal/server/service_test.go` — `respect_robots` default/opt-out, resume persistence, `/api/crawl/stats` `robots_blocked`, `allow_local` rejection
-- [ ] Extend `testsite/server.py` and `scripts/run_e2e_mock.py` (`check_robots_compliance`)
+- [x] `internal/fetcher/robots_test.go` — `singleflight`, TTL/negative TTL, bounded LRU, `500 KiB` cap, SSRF & 5-hop redirect guard, `4xx`/`5xx`/timeout/`ParseError`, `Crawl-delay` cap
+- [x] `internal/urlmanager/manager_test.go` — `RobotsBlocked` count, `Snapshot` parity, `RetryFailed` reset
+- [x] `internal/state/recovery_test.go` — v1 `nil` vs explicit `false` `RespectRobots` checkpoint recovery & `Stats.RobotsBlocked`
+- [x] `internal/controller/controller_test.go` — `WorkerPool` pre-fetch blocking, `CrawlDelay` propagation, cancellation preservation (`Close()`), update `TestController_MaxPages_SeedOnly` for `RespectRobots` default
+- [x] `internal/server/handlers_test.go` & `internal/server/service_test.go` — `respect_robots` default/opt-out, resume persistence, `/api/crawl/stats` `robots_blocked`, `allow_local` rejection
+- [x] Extend `testsite/server.py` and `scripts/run_e2e_mock.py` (`check_robots_compliance`)
 
 ---
 

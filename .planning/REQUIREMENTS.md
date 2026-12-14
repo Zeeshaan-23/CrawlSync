@@ -15,8 +15,8 @@ Requirements for completing the single-node polite/resilient crawler and transit
 
 ### Politeness & `robots.txt` Compliance
 
-- [ ] **POLITE-01**: `RobotsCache` (`internal/fetcher/robots.go`) fetches, parses (RFC 9309 via `temoto/robotstxt`), and caches `robots.txt` per host (24h TTL, bounded LRU, 500 KiB body cap, `singleflight` dedup, SSRF-safe transport)
-- [ ] **POLITE-02**: Crawler enforces `Disallow`/`Allow` path rules (`4xx` = allow-all, `5xx` = fail-closed temporary disallow) and bounded `Crawl-delay` directives
+- [x] **POLITE-01**: `RobotsCache` (`internal/fetcher/robots.go`) fetches, parses (RFC 9309 via `temoto/robotstxt`), and caches `robots.txt` per host (24h TTL, bounded LRU, 500 KiB body cap, `singleflight` dedup, SSRF-safe transport)
+- [x] **POLITE-02**: Crawler enforces `Disallow`/`Allow` path rules (`4xx` = allow-all, `5xx` = fail-closed temporary disallow) and bounded `Crawl-delay` directives
 
 ### Rate Limiting & Retry Resilience
 
@@ -60,8 +60,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 | FETCH-01 | Phase 1 | Complete |
 | FETCH-02 | Phase 1 | Complete |
 | FETCH-03 | Phase 1 | Complete |
-| POLITE-01 | Phase 2 | Pending |
-| POLITE-02 | Phase 2 | Pending |
+| POLITE-01 | Phase 2 | Complete |
+| POLITE-02 | Phase 2 | Complete |
 | SCHED-01 | Phase 3 | Pending |
 | SCHED-02 | Phase 3 | Pending |
 | SCHED-03 | Phase 3 | Pending |

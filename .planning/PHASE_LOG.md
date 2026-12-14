@@ -76,15 +76,23 @@
     - Mapped 19 files to existing codebase patterns in `02-PATTERNS.md` and generated `02-VALIDATION.md` plus executable plans (`02-01` through `02-05`).
     - Verified via `gsd-plan-checker` (PASS: `0` blockers, `0` warnings, `0` info) and post-planning coverage gates (`6/6` requirements/decisions covered).
 
-11. **Dashboard Unslop & README Update**
+11. **Dashboard Unslop & README Update (`9e27aea`, `554c726`, `eef8610`)**
     - Redesigned `web/` (`assets/logo.svg`, `index.html`, `css/styles.css`, `js/components.js`, `js/dashboard.js`, `js/app.js`) around a matte graphite palette, warm amber signal accent, uniform 1.5-stroke SVG icons, calm sentence-case copy, tabular numbers, asymmetric monitoring proportions, and grounded bottom controls.
     - Updated `README.md` with Phase 1 hardening, `MaxDepth` semantics (`0` / `-1`), CI/E2E suite details, accurate codebase inventory, and a high-level Development Plan & Future Scope overview.
+
+12. **Phase 2 Execution & Verification (`/gsd-execute-phase 2` — 2026-12-14, `f77269b`)**
+    - **Wave 1 (`02-01`):** Added `github.com/temoto/robotstxt v1.1.2` and `golang.org/x/sync v0.25.0`; extracted `newSSRFTransport`, `newCheckRedirect`, and `(*Fetcher).Transport()` in `internal/fetcher/fetcher.go`; built `RobotsCache` (`internal/fetcher/robots.go`) with `singleflight.DoChan`, `1,024`-host bounded LRU (`24h`/`5m` TTLs), `500 KiB` newline-safe truncation, 5-hop cross-host SSRF redirect handling, `TestAgent` enforcement (`4xx` allow-all, `5xx`/timeout fail-closed, `ParseError` fallback), and `MaxCrawlDelay` (`30s`) capping; added 8 unit/race tests in `internal/fetcher/robots_test.go`.
+    - **Wave 2 (`02-02`):** Exported `RobotsBlockedErrorPrefix = "robots.txt disallowed"` and `Stats.RobotsBlocked` (`internal/urlmanager/manager.go`) keeping `URLStatus` strictly 4 states, and added `RespectRobots *bool` (`json:"respectRobots,omitempty"`) to `state.CheckpointConfig` with legacy v1 compatibility tests.
+    - **Wave 3 (`02-03`):** Enforced pre-fetch `RobotsCache.Check` inside `WorkerPool.processJob` (propagating `CrawlDelay` without sleeping and preserving caller `context.Canceled`), wired `Config.RespectRobots` (`true` default) and `RobotsCache.Close()` before `wg.Wait()` in `Controller`, updated `TestController_MaxPages_SeedOnly`, and added controller compliance tests.
+    - **Wave 4 (`02-04`):** Exposed `respect_robots` and `robots_blocked` across `internal/server` DTOs, `CrawlerService` precedence/resume logic, and HTTP handlers while keeping `allow_local` strictly omitted from client DTOs (`web/` untouched).
+    - **Wave 5 (`02-05`):** Registered `-ignore-robots` and `Robots Blocked:` summary output in `cmd/crawlsync/main.go`, added dynamic `/robots.txt` + `/robots-blocked.html` routes in `testsite/server.py`, and extended `scripts/run_e2e_mock.py` with `check_robots_compliance`.
+    - **Verification (`02-VERIFICATION.md`):** `gsd-verifier` passed `22/22` must-haves (`POLITE-01`, `POLITE-02`, `D-01`..`D-04`, all STRIDE mitigations); `powershell -ExecutionPolicy Bypass -File scripts/ci.ps1 -StrictHttpErrors` passed end-to-end.
 
 ---
 
 ## Upcoming Phases
 - **Phase 1:** Fetcher Correctness & SSRF Hardening (`FETCH-01`, `FETCH-02`, `FETCH-03`) — *Complete (`56254fb`)*
-- **Phase 2:** RFC 9309 `robots.txt` Compliance (`POLITE-01`, `POLITE-02`) — *Planned (ready to execute)*
-- **Phase 3:** Per-Domain Rate Limiting & Retry/Backoff Scheduler (`SCHED-01`, `SCHED-02`, `SCHED-03`)
+- **Phase 2:** RFC 9309 `robots.txt` Compliance (`POLITE-01`, `POLITE-02`) — *Complete (`f77269b`)*
+- **Phase 3:** Per-Domain Rate Limiting & Retry/Backoff Scheduler (`SCHED-01`, `SCHED-02`, `SCHED-03`) — *Next*
 - **Phase 4:** Distributed Interfaces & Storage Decoupling (`PREP-01`, `PREP-02`)
 - **Phase 5:** Distributed Crawling Architecture (`DIST-01`)
