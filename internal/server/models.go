@@ -35,6 +35,7 @@ type StartCrawlRequestDTO struct {
 	MaxDepth       *int   `json:"max_depth,omitempty"`
 	TimeoutSeconds *int   `json:"timeout_seconds,omitempty"`
 	SameDomain     *bool  `json:"same_domain,omitempty"`
+	RespectRobots  *bool  `json:"respect_robots,omitempty"`
 	Resume         *bool  `json:"resume,omitempty"`
 	RetryFailed    *bool  `json:"retry_failed,omitempty"`
 	PauseOnStart   *bool  `json:"pause_on_start,omitempty"`
@@ -51,6 +52,7 @@ type CrawlStatusResponseDTO struct {
 	MaxPages          int    `json:"max_pages,omitempty"`
 	MaxDepth          int    `json:"max_depth"`
 	SameDomain        bool   `json:"same_domain"`
+	RespectRobots     bool   `json:"respect_robots"`
 	CumulativeElapsed int64  `json:"cumulative_elapsed_ms"`
 	IsResumed         bool   `json:"is_resumed"`
 	IsPaused          bool   `json:"is_paused"`
@@ -64,6 +66,7 @@ type CrawlStatsResponseDTO struct {
 	InProgress      int `json:"in_progress"`
 	Completed       int `json:"completed"`
 	Failed          int `json:"failed"`
+	RobotsBlocked   int `json:"robots_blocked"`
 }
 
 // CrawlSessionResponseDTO is returned when a crawl session starts or resumes.
@@ -75,6 +78,7 @@ type CrawlSessionResponseDTO struct {
 	MaxPages           int    `json:"max_pages"`
 	MaxDepth           int    `json:"max_depth"`
 	SameDomain         bool   `json:"same_domain"`
+	RespectRobots      bool   `json:"respect_robots"`
 	StorageDir         string `json:"storage_dir"`
 	CheckpointDir      string `json:"checkpoint_dir"`
 	CheckpointInterval string `json:"checkpoint_interval"`

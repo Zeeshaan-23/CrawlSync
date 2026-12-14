@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -856,4 +858,354 @@ func TestService_ResumePreservesMaxDepthZeroAndUnlimited(t *testing.T) {
 			}
 		})
 	}
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestService_ResumePreservesRespectRobots(t *testing.T) {
+	var blockedHits atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/robots.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = fmt.Fprint(w, "User-agent: *\nDisallow: /blocked.html\n")
+		case "/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprint(w, `<html><body><a href="/allowed.html">Allowed</a><a href="/blocked.html">Blocked</a></body></html>`)
+		case "/allowed.html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprint(w, `<html><body>Allowed</body></html>`)
+		case "/blocked.html":
+			blockedHits.Add(1)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprint(w, `<html><body>Blocked</body></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	tests := []struct {
+		name              string
+		respectRobots     *bool
+		wantRespectRobots bool
+		wantCompleted     int
+		wantRobotsBlocked int
+		wantBlockedHits   int64
+	}{
+		{
+			name:              "NilDefaultsToTrue",
+			respectRobots:     nil,
+			wantRespectRobots: true,
+			wantCompleted:     2,
+			wantRobotsBlocked: 1,
+			wantBlockedHits:   0,
+		},
+		{
+			name:              "ExplicitFalsePersists",
+			respectRobots:     boolPtr(false),
+			wantRespectRobots: false,
+			wantCompleted:     3,
+			wantRobotsBlocked: 0,
+			wantBlockedHits:   1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			blockedHits.Store(0)
+			tempDir, err := os.MkdirTemp("", "crawlsync_svc_robots_*")
+			if err != nil {
+				t.Fatalf("failed creating temp dir: %v", err)
+			}
+			defer os.RemoveAll(tempDir)
+
+			s := NewCrawlerService(ServiceOptions{
+				DefaultStorageDir:    filepath.Join(tempDir, "pages"),
+				DefaultCheckpointDir: filepath.Join(tempDir, "checkpoints"),
+				AllowLocal:           true,
+			})
+
+			started, err := s.StartCrawl(StartCrawlRequest{
+				URL:           ts.URL + "/",
+				Workers:       1,
+				MaxPages:      10,
+				MaxDepth:      func() *int { d := 2; return &d }(),
+				RespectRobots: tc.respectRobots,
+				PauseOnStart:  true,
+			})
+			if err != nil {
+				t.Fatalf("initial StartCrawl failed: %v", err)
+			}
+			if started.RespectRobots != tc.wantRespectRobots {
+				t.Fatalf("started.RespectRobots = %v, want %v", started.RespectRobots, tc.wantRespectRobots)
+			}
+
+			cp, err := s.CreateCheckpoint()
+			if err != nil {
+				t.Fatalf("CreateCheckpoint failed: %v", err)
+			}
+			if cp.Config.RespectRobots == nil || *cp.Config.RespectRobots != tc.wantRespectRobots {
+				t.Fatalf("checkpoint RespectRobots = %v, want %v", cp.Config.RespectRobots, tc.wantRespectRobots)
+			}
+			if err := s.StopCrawl(); err != nil {
+				t.Fatalf("StopCrawl failed: %v", err)
+			}
+
+			resumed, err := s.StartCrawl(StartCrawlRequest{
+				Resume:       true,
+				PauseOnStart: true,
+			})
+			if err != nil {
+				t.Fatalf("resume StartCrawl failed: %v", err)
+			}
+			if resumed.RespectRobots != tc.wantRespectRobots {
+				t.Fatalf("resumed.RespectRobots = %v, want %v", resumed.RespectRobots, tc.wantRespectRobots)
+			}
+			if st := s.GetStatus(); st.RespectRobots != tc.wantRespectRobots {
+				t.Fatalf("GetStatus().RespectRobots = %v, want %v", st.RespectRobots, tc.wantRespectRobots)
+			}
+			if sessInfo, err := s.GetSessionInfo(); err != nil || sessInfo.RespectRobots != tc.wantRespectRobots {
+				t.Fatalf("GetSessionInfo().RespectRobots = %v (err=%v), want %v", sessInfo, err, tc.wantRespectRobots)
+			}
+
+			if err := s.ResumeCrawl(); err != nil {
+				t.Fatalf("ResumeCrawl failed: %v", err)
+			}
+			waitForState(t, s, StateCompleted, 5*time.Second)
+
+			stats, err := s.GetStats()
+			if err != nil {
+				t.Fatalf("GetStats failed: %v", err)
+			}
+			if stats.Completed != tc.wantCompleted {
+				t.Errorf("stats.Completed = %d, want %d", stats.Completed, tc.wantCompleted)
+			}
+			if stats.RobotsBlocked != tc.wantRobotsBlocked {
+				t.Errorf("stats.RobotsBlocked = %d, want %d", stats.RobotsBlocked, tc.wantRobotsBlocked)
+			}
+			if got := blockedHits.Load(); got != tc.wantBlockedHits {
+				t.Errorf("blockedHits = %d, want %d", got, tc.wantBlockedHits)
+			}
+		})
+	}
+
+	t.Run("ServiceOptionsDefaultAndPrecedence", func(t *testing.T) {
+		blockedHits.Store(0)
+		tempDir, err := os.MkdirTemp("", "crawlsync_svc_robots_opts_*")
+		if err != nil {
+			t.Fatalf("failed creating temp dir: %v", err)
+		}
+		defer os.RemoveAll(tempDir)
+
+		pagesDir := filepath.Join(tempDir, "pages")
+		cpDir := filepath.Join(tempDir, "checkpoints")
+
+		// Idle service defaults to true when DefaultRespectRobots is nil
+		defaultSvc := NewCrawlerService(ServiceOptions{
+			DefaultStorageDir:    pagesDir,
+			DefaultCheckpointDir: cpDir,
+			AllowLocal:           true,
+		})
+		if st := defaultSvc.GetStatus(); !st.RespectRobots {
+			t.Fatalf("idle GetStatus().RespectRobots = false, want true")
+		}
+
+		// ServiceOptions.DefaultRespectRobots = false shapes idle GetStatus() and new crawls unless overridden
+		optOutSvc := NewCrawlerService(ServiceOptions{
+			DefaultStorageDir:    pagesDir,
+			DefaultCheckpointDir: cpDir,
+			DefaultRespectRobots: boolPtr(false),
+			AllowLocal:           true,
+		})
+		if st := optOutSvc.GetStatus(); st.RespectRobots {
+			t.Fatalf("idle GetStatus().RespectRobots = true, want false when DefaultRespectRobots=false")
+		}
+
+		// Inherit DefaultRespectRobots=false on new crawl
+		info1, err := optOutSvc.StartCrawl(StartCrawlRequest{
+			URL:      ts.URL + "/",
+			Workers:  1,
+			MaxPages: 10,
+		})
+		if err != nil {
+			t.Fatalf("StartCrawl inheriting DefaultRespectRobots=false failed: %v", err)
+		}
+		if info1.RespectRobots {
+			t.Fatalf("info1.RespectRobots = true, want false")
+		}
+		waitForState(t, optOutSvc, StateCompleted, 5*time.Second)
+		stats1, err := optOutSvc.GetStats()
+		if err != nil {
+			t.Fatalf("GetStats failed: %v", err)
+		}
+		if stats1.Completed != 3 || stats1.RobotsBlocked != 0 || blockedHits.Load() != 1 {
+			t.Fatalf("unexpected stats inheriting DefaultRespectRobots=false: %+v, blockedHits=%d", stats1, blockedHits.Load())
+		}
+
+		// Explicit request RespectRobots=true overrides DefaultRespectRobots=false
+		blockedHits.Store(0)
+		info2, err := optOutSvc.StartCrawl(StartCrawlRequest{
+			URL:           ts.URL + "/",
+			Workers:       1,
+			MaxPages:      10,
+			RespectRobots: boolPtr(true),
+			PauseOnStart:  true,
+		})
+		if err != nil {
+			t.Fatalf("StartCrawl overriding DefaultRespectRobots failed: %v", err)
+		}
+		if !info2.RespectRobots {
+			t.Fatalf("info2.RespectRobots = false, want true")
+		}
+		if _, err := optOutSvc.CreateCheckpoint(); err != nil {
+			t.Fatalf("CreateCheckpoint failed: %v", err)
+		}
+		if err := optOutSvc.StopCrawl(); err != nil {
+			t.Fatalf("StopCrawl failed: %v", err)
+		}
+
+		// Resume with DefaultRespectRobots=false preserves checkpoint RespectRobots=true when req.RespectRobots is nil
+		resumedTrue, err := optOutSvc.StartCrawl(StartCrawlRequest{
+			Resume:       true,
+			PauseOnStart: true,
+		})
+		if err != nil {
+			t.Fatalf("resume StartCrawl failed: %v", err)
+		}
+		if !resumedTrue.RespectRobots {
+			t.Fatalf("resumedTrue.RespectRobots = false, want checkpoint true to beat DefaultRespectRobots=false")
+		}
+		if err := optOutSvc.StopCrawl(); err != nil {
+			t.Fatalf("StopCrawl failed: %v", err)
+		}
+
+		// Explicit request override on resume beats checkpoint RespectRobots
+		resumedOverride, err := optOutSvc.StartCrawl(StartCrawlRequest{
+			Resume:        true,
+			RespectRobots: boolPtr(false),
+			PauseOnStart:  true,
+		})
+		if err != nil {
+			t.Fatalf("resume override StartCrawl failed: %v", err)
+		}
+		if resumedOverride.RespectRobots {
+			t.Fatalf("resumedOverride.RespectRobots = true, want explicit false override")
+		}
+		_ = optOutSvc.StopCrawl()
+
+		// Legacy v1 checkpoint (RespectRobots == nil) falls back to DefaultRespectRobots (or true when nil)
+		legacyDir, err := os.MkdirTemp("", "crawlsync_svc_legacy_robots_*")
+		if err != nil {
+			t.Fatalf("failed creating legacy temp dir: %v", err)
+		}
+		defer os.RemoveAll(legacyDir)
+		legacyPages := filepath.Join(legacyDir, "pages")
+		legacyCPDir := filepath.Join(legacyDir, "checkpoints")
+		normRoot, _ := urlmanager.NormalizeURL(ts.URL + "/")
+		cm := state.NewCheckpointManager(legacyCPDir)
+		if _, err := cm.Save("session_legacy_robots", state.CheckpointConfig{
+			StartURL:       ts.URL + "/",
+			WorkerCount:    1,
+			MaxPages:       10,
+			MaxDepth:       2,
+			RequestTimeout: "5s",
+			SameDomainOnly: true,
+			RespectRobots:  nil,
+			StorageDir:     legacyPages,
+		}, urlmanager.Snapshot{
+			Stats: urlmanager.Stats{TotalDiscovered: 1, Pending: 1},
+			URLs: []urlmanager.URLItem{
+				{Sequence: 1, URL: ts.URL + "/", Normalized: normRoot, Status: urlmanager.StatusPending, Depth: 0},
+			},
+		}); err != nil {
+			t.Fatalf("failed saving legacy checkpoint: %v", err)
+		}
+
+		legacyDefaultSvc := NewCrawlerService(ServiceOptions{
+			DefaultStorageDir:    legacyPages,
+			DefaultCheckpointDir: legacyCPDir,
+			AllowLocal:           true,
+		})
+		resumedLegacyDefault, err := legacyDefaultSvc.StartCrawl(StartCrawlRequest{Resume: true, PauseOnStart: true})
+		if err != nil {
+			t.Fatalf("legacy resume with nil DefaultRespectRobots failed: %v", err)
+		}
+		if !resumedLegacyDefault.RespectRobots {
+			t.Fatalf("resumedLegacyDefault.RespectRobots = false, want true")
+		}
+		_ = legacyDefaultSvc.StopCrawl()
+
+		legacyOptOutSvc := NewCrawlerService(ServiceOptions{
+			DefaultStorageDir:    legacyPages,
+			DefaultCheckpointDir: legacyCPDir,
+			DefaultRespectRobots: boolPtr(false),
+			AllowLocal:           true,
+		})
+		resumedLegacyOptOut, err := legacyOptOutSvc.StartCrawl(StartCrawlRequest{Resume: true, PauseOnStart: true})
+		if err != nil {
+			t.Fatalf("legacy resume with DefaultRespectRobots=false failed: %v", err)
+		}
+		if resumedLegacyOptOut.RespectRobots {
+			t.Fatalf("resumedLegacyOptOut.RespectRobots = true, want false from DefaultRespectRobots")
+		}
+		_ = legacyOptOutSvc.StopCrawl()
+	})
+
+	t.Run("AllowLocalFalse_EnforcedWithRespectRobotsFalse", func(t *testing.T) {
+		var localHits atomic.Int64
+		localTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			localHits.Add(1)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprint(w, `<html><body>Should not be reachable</body></html>`)
+		}))
+		defer localTarget.Close()
+
+		tempDir, err := os.MkdirTemp("", "crawlsync_svc_ssrf_iso_*")
+		if err != nil {
+			t.Fatalf("failed creating temp dir: %v", err)
+		}
+		defer os.RemoveAll(tempDir)
+
+		s := NewCrawlerService(ServiceOptions{
+			DefaultStorageDir:    filepath.Join(tempDir, "pages"),
+			DefaultCheckpointDir: filepath.Join(tempDir, "checkpoints"),
+			DefaultRespectRobots: boolPtr(false),
+			AllowLocal:           false,
+		})
+
+		info, err := s.StartCrawl(StartCrawlRequest{
+			URL:           localTarget.URL + "/",
+			Workers:       1,
+			MaxPages:      5,
+			RespectRobots: boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("StartCrawl failed: %v", err)
+		}
+		if info.RespectRobots {
+			t.Fatalf("expected RespectRobots=false on session info")
+		}
+
+		waitForState(t, s, StateCompleted, 5*time.Second)
+
+		if hits := localHits.Load(); hits != 0 {
+			t.Fatalf("SSRF violation: local target received %d hits with AllowLocal=false and RespectRobots=false", hits)
+		}
+
+		stats, err := s.GetStats()
+		if err != nil {
+			t.Fatalf("GetStats failed: %v", err)
+		}
+		if stats.Completed != 0 || stats.Failed != 1 || stats.RobotsBlocked != 0 {
+			t.Errorf("unexpected stats for SSRF-blocked crawl: %+v", stats)
+		}
+		item, err := s.GetURLBySequence(1)
+		if err != nil {
+			t.Fatalf("GetURLBySequence(1) failed: %v", err)
+		}
+		if !strings.Contains(item.ErrorMessage, "private/local IP blocked") {
+			t.Errorf("expected private/local IP blocked error, got: %q", item.ErrorMessage)
+		}
+	})
 }

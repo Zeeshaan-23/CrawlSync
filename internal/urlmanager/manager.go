@@ -19,6 +19,10 @@ const (
 	StatusInProgress URLStatus = "in_progress"
 	StatusCompleted  URLStatus = "completed"
 	StatusFailed     URLStatus = "failed"
+
+	// RobotsBlockedErrorPrefix is the canonical ErrorMessage prefix for URLs
+	// marked StatusFailed due to robots.txt disallow or fail-closed rules (D-01).
+	RobotsBlockedErrorPrefix = "robots.txt disallowed"
 )
 
 // URLItem holds the tracking metadata for a single discovered URL.
@@ -47,6 +51,7 @@ type Stats struct {
 	InProgress      int `json:"in_progress"`
 	Completed       int `json:"completed"`
 	Failed          int `json:"failed"`
+	RobotsBlocked   int `json:"robots_blocked"`
 }
 
 // Snapshot represents a point-in-time, internally consistent copy of all URL records and statistics.
@@ -193,6 +198,22 @@ func (m *Manager) GetStatus(normURL string) (*URLItem, bool) {
 	return &copied, true
 }
 
+func tallyItemStatus(stats *Stats, item *URLItem) {
+	switch item.Status {
+	case StatusPending:
+		stats.Pending++
+	case StatusInProgress:
+		stats.InProgress++
+	case StatusCompleted:
+		stats.Completed++
+	case StatusFailed:
+		stats.Failed++
+		if strings.HasPrefix(item.ErrorMessage, RobotsBlockedErrorPrefix) {
+			stats.RobotsBlocked++
+		}
+	}
+}
+
 // GetStats calculates current crawl statistics.
 // OS CONCEPT:
 // Crawl-completion condition: pending == 0 AND in_progress == 0.
@@ -204,16 +225,7 @@ func (m *Manager) GetStats() Stats {
 	stats.TotalDiscovered = len(m.urls)
 
 	for _, item := range m.urls {
-		switch item.Status {
-		case StatusPending:
-			stats.Pending++
-		case StatusInProgress:
-			stats.InProgress++
-		case StatusCompleted:
-			stats.Completed++
-		case StatusFailed:
-			stats.Failed++
-		}
+		tallyItemStatus(&stats, item)
 	}
 	return stats
 }
@@ -235,16 +247,7 @@ func (m *Manager) Snapshot() Snapshot {
 
 	for _, item := range m.urls {
 		urlsCopy = append(urlsCopy, *item) // Value copy: item is a struct with non-pointer fields
-		switch item.Status {
-		case StatusPending:
-			stats.Pending++
-		case StatusInProgress:
-			stats.InProgress++
-		case StatusCompleted:
-			stats.Completed++
-		case StatusFailed:
-			stats.Failed++
-		}
+		tallyItemStatus(&stats, item)
 	}
 
 	// Sort URLs deterministically by sequence number

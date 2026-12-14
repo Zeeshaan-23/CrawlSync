@@ -44,7 +44,8 @@ type ServiceOptions struct {
 	DefaultCheckpointDir      string
 	DefaultWorkerCount        int
 	DefaultCheckpointInterval time.Duration
-	AllowLocal                bool // Operator-controlled: controls access to localhost/private networks (SSRF defense)
+	DefaultRespectRobots      *bool // Defaults to true when nil
+	AllowLocal                bool  // Operator-controlled: controls access to localhost/private networks (SSRF defense)
 }
 
 // StartCrawlRequest contains internal/service parameters to start or resume a crawl.
@@ -53,9 +54,10 @@ type StartCrawlRequest struct {
 	URL                string
 	Workers            int
 	MaxPages           int
-	MaxDepth           *int // 0 = seed-only, -1 = unlimited; defaults to 2 (or checkpoint on resume) when nil
+	MaxDepth           *int  // 0 = seed-only, -1 = unlimited; defaults to 2 (or checkpoint on resume) when nil
 	TimeoutSeconds     int
 	SameDomain         *bool // Defaults to true if nil
+	RespectRobots      *bool // Defaults to ServiceOptions.DefaultRespectRobots (or true) when nil
 	StorageDir         string
 	CheckpointDir      string
 	CheckpointInterval time.Duration
@@ -75,6 +77,7 @@ type CrawlStatusInfo struct {
 	MaxPages          int            `json:"max_pages,omitempty"`
 	MaxDepth          int            `json:"max_depth"`
 	SameDomain        bool           `json:"same_domain"`
+	RespectRobots     bool           `json:"respect_robots"`
 	CumulativeElapsed time.Duration  `json:"cumulative_elapsed"`
 	IsResumed         bool           `json:"is_resumed"`
 	IsPaused          bool           `json:"is_paused"`
@@ -90,6 +93,7 @@ type CrawlSessionInfo struct {
 	MaxPages           int            `json:"max_pages"`
 	MaxDepth           int            `json:"max_depth"`
 	SameDomain         bool           `json:"same_domain"`
+	RespectRobots      bool           `json:"respect_robots"`
 	StorageDir         string         `json:"storage_dir"`
 	CheckpointDir      string         `json:"checkpoint_dir"`
 	CheckpointInterval time.Duration  `json:"checkpoint_interval"`
@@ -123,6 +127,10 @@ func NewCrawlerService(opts ServiceOptions) *CrawlerService {
 	}
 	if opts.DefaultCheckpointDir == "" {
 		opts.DefaultCheckpointDir = filepath.Join("data", "checkpoints")
+	}
+	if opts.DefaultRespectRobots != nil {
+		v := *opts.DefaultRespectRobots
+		opts.DefaultRespectRobots = &v
 	}
 
 	return &CrawlerService{
@@ -196,6 +204,11 @@ func (s *CrawlerService) startSessionInternal(req StartCrawlRequest, pauseOnStar
 		sameDomain = *req.SameDomain
 	}
 
+	respectRobots := true
+	if s.options.DefaultRespectRobots != nil {
+		respectRobots = *s.options.DefaultRespectRobots
+	}
+
 	workerCount := req.Workers
 	if workerCount < 1 {
 		if s.options.DefaultWorkerCount > 0 {
@@ -266,6 +279,9 @@ func (s *CrawlerService) startSessionInternal(req StartCrawlRequest, pauseOnStar
 		if req.SameDomain == nil {
 			sameDomain = cp.Config.SameDomainOnly
 		}
+		if req.RespectRobots == nil && cp.Config.RespectRobots != nil {
+			respectRobots = *cp.Config.RespectRobots
+		}
 
 		mgr = urlmanager.NewManager()
 		if err := mgr.Restore(cp.URLs, urlmanager.RestoreOptions{
@@ -287,6 +303,10 @@ func (s *CrawlerService) startSessionInternal(req StartCrawlRequest, pauseOnStar
 		mgr = urlmanager.NewManager()
 	}
 
+	if req.RespectRobots != nil {
+		respectRobots = *req.RespectRobots
+	}
+
 	cfg = controller.Config{
 		StartURL:           startURL,
 		WorkerCount:        workerCount,
@@ -298,6 +318,7 @@ func (s *CrawlerService) startSessionInternal(req StartCrawlRequest, pauseOnStar
 		CheckpointInterval: cpInterval,
 		SameDomainOnly:     sameDomain,
 		AllowLocal:         s.options.AllowLocal, // Operator controlled
+		RespectRobots:      &respectRobots,
 		SessionID:          sessID,
 		CumulativeElapsed:  cumElapsed,
 		InitialSequence:    initSeq,
@@ -339,6 +360,7 @@ func (s *CrawlerService) startSessionInternal(req StartCrawlRequest, pauseOnStar
 		MaxPages:           cfg.MaxPages,
 		MaxDepth:           cfg.MaxDepth,
 		SameDomain:         cfg.SameDomainOnly,
+		RespectRobots:      cfg.EffectiveRespectRobots(),
 		StorageDir:         cfg.StorageDir,
 		CheckpointDir:      cfg.CheckpointDir,
 		CheckpointInterval: cfg.CheckpointInterval,
@@ -503,16 +525,26 @@ func (s *CrawlerService) GetStatus() CrawlStatusInfo {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	respectRobots := true
+	if s.state == StateIdle && s.activeSessionID == "" {
+		if s.options.DefaultRespectRobots != nil {
+			respectRobots = *s.options.DefaultRespectRobots
+		}
+	} else {
+		respectRobots = s.activeConfig.EffectiveRespectRobots()
+	}
+
 	info := CrawlStatusInfo{
-		State:       s.state,
-		SessionID:   s.activeSessionID,
-		StartURL:    s.activeConfig.StartURL,
-		WorkerCount: s.activeConfig.WorkerCount,
-		MaxPages:    s.activeConfig.MaxPages,
-		MaxDepth:    s.activeConfig.MaxDepth,
-		SameDomain:  s.activeConfig.SameDomainOnly,
-		IsPaused:    s.state == StatePaused,
-		IsResumed:   s.activeConfig.IsResumed,
+		State:         s.state,
+		SessionID:     s.activeSessionID,
+		StartURL:      s.activeConfig.StartURL,
+		WorkerCount:   s.activeConfig.WorkerCount,
+		MaxPages:      s.activeConfig.MaxPages,
+		MaxDepth:      s.activeConfig.MaxDepth,
+		SameDomain:    s.activeConfig.SameDomainOnly,
+		RespectRobots: respectRobots,
+		IsPaused:      s.state == StatePaused,
+		IsResumed:     s.activeConfig.IsResumed,
 	}
 
 	if s.lastRunError != nil {
@@ -597,6 +629,7 @@ func (s *CrawlerService) GetSessionInfo() (*CrawlSessionInfo, error) {
 		MaxPages:           s.activeConfig.MaxPages,
 		MaxDepth:           s.activeConfig.MaxDepth,
 		SameDomain:         s.activeConfig.SameDomainOnly,
+		RespectRobots:      s.activeConfig.EffectiveRespectRobots(),
 		StorageDir:         s.activeConfig.StorageDir,
 		CheckpointDir:      s.activeConfig.CheckpointDir,
 		CheckpointInterval: s.activeConfig.CheckpointInterval,

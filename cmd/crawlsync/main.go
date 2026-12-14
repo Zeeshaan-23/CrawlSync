@@ -24,6 +24,7 @@ func main() {
 	timeoutSec := flag.Int("timeout", 10, "HTTP request timeout in seconds")
 	checkpointInterval := flag.Duration("checkpoint-interval", 30*time.Second, "Interval between periodic checkpoints (e.g. 10s, 30s)")
 	allowLocal := flag.Bool("allow-local", false, "Allow crawling localhost/private IP addresses")
+	ignoreRobots := flag.Bool("ignore-robots", false, "Ignore robots.txt directives (use only for controlled local benchmarks/tests)")
 	resume := flag.Bool("resume", false, "Resume crawl session from checkpoint")
 	retryFailed := flag.Bool("retry-failed", false, "Retry previously failed URLs when resuming")
 	storageDirFlag := flag.String("dir", "data/pages", "Storage directory for downloaded HTML pages")
@@ -40,7 +41,8 @@ func main() {
 
 	if *serve {
 		checkpointDir := resolveCheckpointDir(*checkpointDirFlag, *storageDirFlag, explicitFlags["checkpoint-dir"])
-		runServerMode(*host, *port, *storageDirFlag, checkpointDir, *workers, *checkpointInterval, *allowLocal, *resume, *retryFailed)
+		respectRobots := !*ignoreRobots
+		runServerMode(*host, *port, *storageDirFlag, checkpointDir, *workers, *checkpointInterval, *allowLocal, respectRobots, *resume, *retryFailed)
 		return
 	}
 
@@ -107,6 +109,14 @@ func main() {
 			cpInterval = *checkpointInterval
 		}
 
+		respectRobots := true
+		if cp.Config.RespectRobots != nil {
+			respectRobots = *cp.Config.RespectRobots
+		}
+		if explicitFlags["ignore-robots"] {
+			respectRobots = !*ignoreRobots
+		}
+
 		cfg = controller.Config{
 			StartURL:           cp.Config.StartURL,
 			WorkerCount:        workerCount,
@@ -118,6 +128,7 @@ func main() {
 			CheckpointInterval: cpInterval,
 			SameDomainOnly:     cp.Config.SameDomainOnly,
 			AllowLocal:         *allowLocal, // Safety permissions come strictly from CLI
+			RespectRobots:      &respectRobots,
 			SessionID:          cp.SessionID,
 			CumulativeElapsed:  cp.CumulativeElapsed,
 			InitialSequence:    cp.Sequence,
@@ -141,6 +152,7 @@ func main() {
 		fmt.Printf("Max Pages:           %d\n", cfg.MaxPages)
 		fmt.Printf("Max Depth:           %d\n", cfg.MaxDepth)
 		fmt.Printf("Allow Local IPs:     %t\n", cfg.AllowLocal)
+		fmt.Printf("Respect Robots:      %t\n", respectRobots)
 		fmt.Printf("Retry Failed:        %t\n", *retryFailed)
 	} else {
 		if *maxDepth < -1 {
@@ -154,6 +166,8 @@ func main() {
 			checkpointDir = filepath.Join(filepath.Dir(storageDir), "checkpoints")
 		}
 
+		respectRobots := !*ignoreRobots
+
 		cfg = controller.Config{
 			StartURL:           *targetURL,
 			WorkerCount:        *workers,
@@ -165,6 +179,7 @@ func main() {
 			CheckpointInterval: *checkpointInterval,
 			SameDomainOnly:     true,
 			AllowLocal:         *allowLocal,
+			RespectRobots:      &respectRobots,
 		}
 
 		fmt.Printf("Seed URL:            %s\n", *targetURL)
@@ -174,6 +189,7 @@ func main() {
 		fmt.Printf("Request Timeout:     %d seconds\n", *timeoutSec)
 		fmt.Printf("Checkpoint Interval: %v\n", *checkpointInterval)
 		fmt.Printf("Allow Local IPs:     %t\n", *allowLocal)
+		fmt.Printf("Respect Robots:      %t\n", respectRobots)
 	}
 	fmt.Println("--------------------------------------------------")
 
@@ -208,6 +224,7 @@ func main() {
 	fmt.Printf("Completed:       %d\n", stats.Completed)
 	fmt.Printf("Pending:         %d\n", stats.Pending)
 	fmt.Printf("Failed:          %d\n", stats.Failed)
+	fmt.Printf("Robots Blocked:  %d\n", stats.RobotsBlocked)
 	fmt.Println("==================================================")
 }
 
@@ -251,7 +268,7 @@ func resolveCheckpointDir(cliCheckpointDir, cliStorageDir string, explicitCheckp
 // OS CONCEPT - SERVICE DAEMONIZATION & CLEAN DECOUPLING:
 // The server operates as an HTTP service daemon without spawning any crawler
 // threads or controllers until an explicit client request is accepted.
-func runServerMode(host string, port int, storageDir, checkpointDir string, workers int, cpInterval time.Duration, allowLocal, resume, retryFailed bool) {
+func runServerMode(host string, port int, storageDir, checkpointDir string, workers int, cpInterval time.Duration, allowLocal, respectRobots, resume, retryFailed bool) {
 	if port < 1 || port > 65535 {
 		fmt.Printf("[Server ERROR] Invalid port %d: must be between 1 and 65535\n", port)
 		os.Exit(1)
@@ -266,6 +283,7 @@ func runServerMode(host string, port int, storageDir, checkpointDir string, work
 		DefaultCheckpointDir:      checkpointDir,
 		DefaultWorkerCount:        workers,
 		DefaultCheckpointInterval: cpInterval,
+		DefaultRespectRobots:      &respectRobots,
 		AllowLocal:                allowLocal,
 	})
 
@@ -308,6 +326,7 @@ func runServerMode(host string, port int, storageDir, checkpointDir string, work
 	fmt.Printf("Default Workers:     %d\n", workers)
 	fmt.Printf("Checkpoint Interval: %v\n", cpInterval)
 	fmt.Printf("Allow Local IPs:     %t\n", allowLocal)
+	fmt.Printf("Respect Robots:      %t\n", respectRobots)
 	if recoveredSession != nil {
 		fmt.Printf("Recovered Session:   %s (State: %s)\n", recoveredSession.SessionID, recoveredSession.State)
 		fmt.Printf("Recovered Start URL: %s\n", recoveredSession.StartURL)

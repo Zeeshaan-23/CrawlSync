@@ -35,7 +35,11 @@ type FetchResult struct {
 	Error      error
 	Retryable  bool
 	RetryAfter time.Duration
+	CrawlDelay time.Duration
 }
+
+// errSSRFBlocked marks errors triggered by SSRF dial or redirect security checks.
+var errSSRFBlocked = errors.New("SSRF policy blocked")
 
 // Config specifies options for HTTP Fetcher.
 type Config struct {
@@ -69,26 +73,58 @@ func New(cfg Config) *Fetcher {
 		config: cfg,
 	}
 
+	transport := newSSRFTransport(cfg.AllowLocal, cfg.Timeout)
+
+	f.client = &http.Client{
+		Transport:     transport,
+		Timeout:       cfg.Timeout,
+		CheckRedirect: newCheckRedirect(cfg.AllowLocal, cfg.SameDomainOnly, cfg.SeedHost, 10, errors.New("stopped after 10 redirects")),
+	}
+
+	return f
+}
+
+// Transport returns the Fetcher's underlying HTTP RoundTripper so sibling
+// components (such as RobotsCache) share identical SSRF dial and proxy guards.
+func (f *Fetcher) Transport() http.RoundTripper {
+	if f == nil || f.client == nil {
+		return nil
+	}
+	return f.client.Transport
+}
+
+// newSSRFTransport builds an *http.Transport with DNS-pinned DialContext checks
+// and proxy disabling when allowLocal is false.
+func newSSRFTransport(allowLocal bool, timeout time.Duration) *http.Transport {
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+
 	// Custom transport to enforce private IP / SSRF limits at network dial time.
 	// OS Concept: Network dial operates across socket boundaries via the OS network stack.
 	// We intercept DNS resolution and socket connection to enforce security boundaries.
 	dialer := &net.Dialer{
-		Timeout:   cfg.Timeout,
+		Timeout:   timeout,
 		KeepAlive: 30 * time.Second,
 	}
 
 	var proxyFunc func(*http.Request) (*url.URL, error)
-	if cfg.AllowLocal {
+	if allowLocal {
 		proxyFunc = http.ProxyFromEnvironment
 	}
 
-	transport := &http.Transport{
+	return &http.Transport{
 		Proxy: proxyFunc,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if !cfg.AllowLocal {
+			if !allowLocal {
 				host, port, err := net.SplitHostPort(addr)
 				if err != nil {
 					return nil, fmt.Errorf("invalid address: %w", err)
+				}
+
+				lowerHost := strings.ToLower(host)
+				if lowerHost == "" || lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".local") {
+					return nil, fmt.Errorf("%w: connection to disallowed host blocked: %s", errSSRFBlocked, host)
 				}
 
 				// Resolve IP addresses to inspect whether any point to private/local networks
@@ -99,7 +135,7 @@ func New(cfg Config) *Fetcher {
 
 				for _, ip := range ips {
 					if isDisallowedIP(ip) {
-						return nil, fmt.Errorf("connection to private/local IP blocked: %s (%s)", host, ip.String())
+						return nil, fmt.Errorf("%w: connection to private/local IP blocked: %s (%s)", errSSRFBlocked, host, ip.String())
 					}
 				}
 
@@ -116,57 +152,55 @@ func New(cfg Config) *Fetcher {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+}
 
-	f.client = &http.Client{
-		Transport: transport,
-		Timeout:   cfg.Timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
+// newCheckRedirect constructs an http.Client CheckRedirect guard enforcing max hop
+// limits, scheme restrictions, optional same-domain policy, and SSRF host/IP checks.
+func newCheckRedirect(allowLocal, sameDomainOnly bool, seedHost string, rejectAt int, tooManyErr error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if rejectAt > 0 && len(via) >= rejectAt {
+			return tooManyErr
+		}
 
-			scheme := strings.ToLower(req.URL.Scheme)
-			if scheme != "http" && scheme != "https" {
-				return fmt.Errorf("redirect to unsupported scheme blocked: %s", req.URL.Scheme)
-			}
+		scheme := strings.ToLower(req.URL.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return fmt.Errorf("%w: redirect to unsupported scheme blocked: %s", errSSRFBlocked, req.URL.Scheme)
+		}
 
-			if cfg.SameDomainOnly {
-				baseHost := cfg.SeedHost
-				if baseHost == "" && len(via) > 0 {
-					baseHost = via[0].URL.Hostname()
-				}
-				if baseHost != "" && !parser.IsSameDomain(baseHost, req.URL.Hostname()) {
-					return fmt.Errorf("cross-domain redirect blocked: %s -> %s", baseHost, req.URL.Hostname())
-				}
+		if sameDomainOnly {
+			baseHost := seedHost
+			if baseHost == "" && len(via) > 0 {
+				baseHost = via[0].URL.Hostname()
 			}
+			if baseHost != "" && !parser.IsSameDomain(baseHost, req.URL.Hostname()) {
+				return fmt.Errorf("cross-domain redirect blocked: %s -> %s", baseHost, req.URL.Hostname())
+			}
+		}
 
-			// Enforce DNS-resolved IP checks on redirects if local access is disallowed
-			if !cfg.AllowLocal {
-				host := strings.ToLower(req.URL.Hostname())
-				if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") {
-					return fmt.Errorf("redirect to disallowed host blocked: %s", host)
+		// Enforce DNS-resolved IP checks on redirects if local access is disallowed
+		if !allowLocal {
+			host := strings.ToLower(req.URL.Hostname())
+			if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") {
+				return fmt.Errorf("%w: redirect to disallowed host blocked: %s", errSSRFBlocked, host)
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if isDisallowedIP(ip) {
+					return fmt.Errorf("%w: redirect to private IP blocked: %s", errSSRFBlocked, ip.String())
 				}
-				if ip := net.ParseIP(host); ip != nil {
-					if isDisallowedIP(ip) {
-						return fmt.Errorf("redirect to private IP blocked: %s", ip.String())
-					}
-					return nil
-				}
-				ips, err := net.DefaultResolver.LookupIP(req.Context(), "ip", host)
-				if err != nil {
-					return fmt.Errorf("redirect dns resolution failed for %s: %w", host, err)
-				}
-				for _, ip := range ips {
-					if isDisallowedIP(ip) {
-						return fmt.Errorf("redirect to private/local IP blocked: %s (%s)", host, ip.String())
-					}
+				return nil
+			}
+			ips, err := net.DefaultResolver.LookupIP(req.Context(), "ip", host)
+			if err != nil {
+				return fmt.Errorf("%w: redirect dns resolution failed for %s: %w", errSSRFBlocked, host, err)
+			}
+			for _, ip := range ips {
+				if isDisallowedIP(ip) {
+					return fmt.Errorf("%w: redirect to private/local IP blocked: %s (%s)", errSSRFBlocked, host, ip.String())
 				}
 			}
-			return nil
-		},
+		}
+		return nil
 	}
-
-	return f
 }
 
 // isDisallowedIP verifies if an IP belongs to private/internal/loopback ranges.

@@ -63,10 +63,16 @@ type Config struct {
 	CheckpointInterval time.Duration
 	SameDomainOnly     bool
 	AllowLocal         bool
+	RespectRobots      *bool         // Defaults to true when nil (RFC 9309 robots.txt compliance)
 	SessionID          string        // Preserves session ID across recovery
 	CumulativeElapsed  time.Duration // Cumulative elapsed runtime from previous sessions
 	InitialSequence    int64         // Checkpoint sequence to resume monotonically from
 	IsResumed          bool          // Indicates this is a resumed crawl session
+}
+
+// EffectiveRespectRobots reports whether robots.txt enforcement is enabled (default true when nil).
+func (cfg Config) EffectiveRespectRobots() bool {
+	return cfg.RespectRobots == nil || *cfg.RespectRobots
 }
 
 // Controller coordinates the crawling session, acts as the single scheduler,
@@ -88,6 +94,7 @@ type Controller struct {
 	checkpointManager *state.CheckpointManager
 	workerPool        *WorkerPool
 	fetcher           *fetcher.Fetcher
+	robotsCache       *fetcher.RobotsCache
 
 	// Synchronization & Goroutine management
 	wg sync.WaitGroup
@@ -140,6 +147,17 @@ func NewController(cfg Config, mgr *urlmanager.Manager) (*Controller, error) {
 	})
 
 	wp := NewWorkerPool(cfg.WorkerCount, f, cfg.StorageDir, cfg.SameDomainOnly)
+	respectRobots := cfg.EffectiveRespectRobots()
+	var robotsCache *fetcher.RobotsCache
+	if respectRobots {
+		robotsCache = fetcher.NewRobotsCache(fetcher.RobotsConfig{
+			Timeout:    cfg.RequestTimeout,
+			AllowLocal: cfg.AllowLocal,
+			Transport:  f.Transport(),
+		})
+	}
+	wp.SetRobotsPolicy(robotsCache, respectRobots)
+
 	cm := state.NewCheckpointManager(cfg.CheckpointDir)
 	if cfg.InitialSequence > 0 {
 		cm.SetSaveCount(cfg.InitialSequence)
@@ -150,6 +168,9 @@ func NewController(cfg Config, mgr *urlmanager.Manager) (*Controller, error) {
 		var err error
 		sessID, err = state.GenerateSessionID()
 		if err != nil {
+			if robotsCache != nil {
+				robotsCache.Close()
+			}
 			return nil, fmt.Errorf("failed to generate session id: %w", err)
 		}
 	}
@@ -161,6 +182,7 @@ func NewController(cfg Config, mgr *urlmanager.Manager) (*Controller, error) {
 		checkpointManager: cm,
 		workerPool:        wp,
 		fetcher:           f,
+		robotsCache:       robotsCache,
 		state:             StateReady,
 		controlChan:       make(chan controlRequest, 10),
 		doneChan:          make(chan struct{}),
@@ -204,6 +226,11 @@ func (c *Controller) Run(parentCtx context.Context) error {
 		c.state = StateStopped
 		c.stateMu.Unlock()
 		c.closeDone()
+	}()
+	defer func() {
+		if c.robotsCache != nil {
+			c.robotsCache.Close()
+		}
 	}()
 
 	// 1. Initialize pendingJobs queue
@@ -281,6 +308,9 @@ func (c *Controller) Run(parentCtx context.Context) error {
 		select {
 		case <-ctx.Done():
 			// Context canceled (timeout, interruption, or graceful stop)
+			if c.robotsCache != nil {
+				c.robotsCache.Close()
+			}
 			close(jobsChan)
 			c.wg.Wait()
 
@@ -520,6 +550,7 @@ func (c *Controller) saveCheckpoint(reason string) error {
 func (c *Controller) doSaveCheckpoint(reason string) (*state.Checkpoint, error) {
 	snap := c.urlManager.Snapshot()
 
+	respectRobots := c.config.EffectiveRespectRobots()
 	checkpointCfg := state.CheckpointConfig{
 		StartURL:       c.config.StartURL,
 		WorkerCount:    c.config.WorkerCount,
@@ -527,6 +558,7 @@ func (c *Controller) doSaveCheckpoint(reason string) (*state.Checkpoint, error) 
 		MaxDepth:       c.config.MaxDepth,
 		RequestTimeout: c.config.RequestTimeout.String(),
 		SameDomainOnly: c.config.SameDomainOnly,
+		RespectRobots:  &respectRobots,
 		StorageDir:     c.config.StorageDir,
 	}
 
@@ -538,8 +570,8 @@ func (c *Controller) doSaveCheckpoint(reason string) (*state.Checkpoint, error) 
 		return nil, err
 	}
 
-	log.Printf("[Checkpoint] Successfully saved %s checkpoint #%d (Discovered: %d, Completed: %d, Pending: %d)",
-		reason, cp.Sequence, snap.Stats.TotalDiscovered, snap.Stats.Completed, snap.Stats.Pending)
+	log.Printf("[Checkpoint] Successfully saved %s checkpoint #%d (Discovered: %d, Completed: %d, Pending: %d, RobotsBlocked: %d)",
+		reason, cp.Sequence, snap.Stats.TotalDiscovered, snap.Stats.Completed, snap.Stats.Pending, snap.Stats.RobotsBlocked)
 	return cp, nil
 }
 

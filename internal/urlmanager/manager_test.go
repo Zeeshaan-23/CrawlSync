@@ -1,6 +1,8 @@
 package urlmanager
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -308,5 +310,120 @@ func TestRestore_BackslashSavedPath(t *testing.T) {
 	}
 	if got.Status != StatusCompleted {
 		t.Fatalf("expected StatusCompleted for backslash SavedPath %q, got %s", backslashPath, got.Status)
+	}
+}
+
+func TestURLManager_RobotsBlockedStatsAndRestore(t *testing.T) {
+	mgr := NewManager()
+
+	_, pendingURL, err := mgr.TrySchedule("https://example.com/pending", 1)
+	if err != nil {
+		t.Fatalf("TrySchedule pending failed: %v", err)
+	}
+	_ = pendingURL
+
+	_, inProgURL, err := mgr.TrySchedule("https://example.com/in-progress", 1)
+	if err != nil {
+		t.Fatalf("TrySchedule in-progress failed: %v", err)
+	}
+	if err := mgr.MarkInProgress(inProgURL); err != nil {
+		t.Fatalf("MarkInProgress failed: %v", err)
+	}
+
+	_, completedURL, err := mgr.TrySchedule("https://example.com/ok", 0)
+	if err != nil {
+		t.Fatalf("TrySchedule completed failed: %v", err)
+	}
+	if err := mgr.MarkCompleted(completedURL, 200); err != nil {
+		t.Fatalf("MarkCompleted failed: %v", err)
+	}
+
+	_, blocked1, err := mgr.TrySchedule("https://example.com/admin", 1)
+	if err != nil {
+		t.Fatalf("TrySchedule blocked1 failed: %v", err)
+	}
+	if err := mgr.MarkFailed(blocked1, 0, fmt.Errorf("%s: rule /admin", RobotsBlockedErrorPrefix)); err != nil {
+		t.Fatalf("MarkFailed blocked1 failed: %v", err)
+	}
+
+	_, blocked2, err := mgr.TrySchedule("https://example.com/private", 1)
+	if err != nil {
+		t.Fatalf("TrySchedule blocked2 failed: %v", err)
+	}
+	if err := mgr.MarkFailed(blocked2, 0, fmt.Errorf("%s: robots.txt HTTP 503", RobotsBlockedErrorPrefix)); err != nil {
+		t.Fatalf("MarkFailed blocked2 failed: %v", err)
+	}
+
+	_, notFoundURL, err := mgr.TrySchedule("https://example.com/missing", 1)
+	if err != nil {
+		t.Fatalf("TrySchedule missing failed: %v", err)
+	}
+	if err := mgr.MarkFailed(notFoundURL, 404, errors.New("HTTP status 404")); err != nil {
+		t.Fatalf("MarkFailed notFound failed: %v", err)
+	}
+
+	stats := mgr.GetStats()
+	snap := mgr.Snapshot()
+
+	if stats != snap.Stats {
+		t.Fatalf("GetStats() = %+v, Snapshot().Stats = %+v; want identical counts", stats, snap.Stats)
+	}
+	if stats.Failed != 3 {
+		t.Errorf("Failed = %d, want 3", stats.Failed)
+	}
+	if stats.RobotsBlocked != 2 {
+		t.Errorf("RobotsBlocked = %d, want 2", stats.RobotsBlocked)
+	}
+	sum := stats.Pending + stats.InProgress + stats.Completed + stats.Failed
+	if stats.TotalDiscovered != 6 || stats.TotalDiscovered != sum {
+		t.Errorf("TotalDiscovered = %d (sum=%d), want 6 and equality with status sum (%+v)", stats.TotalDiscovered, sum, stats)
+	}
+
+	rawJSON, err := json.Marshal(stats)
+	if err != nil {
+		t.Fatalf("json.Marshal(stats) failed: %v", err)
+	}
+	if !strings.Contains(string(rawJSON), `"robots_blocked":2`) {
+		t.Errorf("marshaled stats JSON %s missing expected robots_blocked count", string(rawJSON))
+	}
+
+	// Restore with RetryFailed: false preserves StatusFailed and RobotsBlocked == 2.
+	restoredKeep := NewManager()
+	if err := restoredKeep.Restore(snap.URLs, RestoreOptions{RetryFailed: false}); err != nil {
+		t.Fatalf("Restore(RetryFailed=false) failed: %v", err)
+	}
+	keepStats := restoredKeep.GetStats()
+	keepSnap := restoredKeep.Snapshot().Stats
+	if keepStats != keepSnap {
+		t.Fatalf("restoredKeep GetStats() = %+v, Snapshot().Stats = %+v; want identical", keepStats, keepSnap)
+	}
+	if keepStats.Failed != 3 || keepStats.RobotsBlocked != 2 {
+		t.Errorf("Restore(RetryFailed=false) stats = %+v, want Failed=3 RobotsBlocked=2", keepStats)
+	}
+	for _, u := range []string{blocked1, blocked2} {
+		item, ok := restoredKeep.GetStatus(u)
+		if !ok || item.Status != StatusFailed || !strings.HasPrefix(item.ErrorMessage, RobotsBlockedErrorPrefix) {
+			t.Errorf("expected %s to remain StatusFailed with robots prefix, got ok=%t item=%+v", u, ok, item)
+		}
+	}
+
+	// Restore with RetryFailed: true demotes failed URLs to StatusPending, clears ErrorMessage, and resets RobotsBlocked == 0.
+	restoredRetry := NewManager()
+	if err := restoredRetry.Restore(snap.URLs, RestoreOptions{RetryFailed: true}); err != nil {
+		t.Fatalf("Restore(RetryFailed=true) failed: %v", err)
+	}
+	retryStats := restoredRetry.GetStats()
+	retrySnap := restoredRetry.Snapshot().Stats
+	if retryStats != retrySnap {
+		t.Fatalf("restoredRetry GetStats() = %+v, Snapshot().Stats = %+v; want identical", retryStats, retrySnap)
+	}
+	if retryStats.Failed != 0 || retryStats.RobotsBlocked != 0 || retryStats.Pending != 5 || retryStats.Completed != 1 {
+		t.Errorf("Restore(RetryFailed=true) stats = %+v, want Pending=5 Completed=1 Failed=0 RobotsBlocked=0", retryStats)
+	}
+	for _, u := range []string{blocked1, blocked2, notFoundURL} {
+		item, ok := restoredRetry.GetStatus(u)
+		if !ok || item.Status != StatusPending || item.ErrorMessage != "" || item.StatusCode != 0 {
+			t.Errorf("expected %s to be demoted to pending with cleared ErrorMessage, got ok=%t item=%+v", u, ok, item)
+		}
 	}
 }

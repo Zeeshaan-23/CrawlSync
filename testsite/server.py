@@ -176,6 +176,16 @@ class DelayedCrawlTestHandler(BaseHTTPRequestHandler):
 
         return None, None
 
+    def _send_bytes(self, status: HTTPStatus, content_type: str, body: bytes, is_head: bool) -> None:
+        """Send an HTTP response with Content-Length, Connection: close, and optional body."""
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if not is_head:
+            self.wfile.write(body)
+
     def do_HEAD(self):
         self._handle_request(is_head=True)
 
@@ -201,19 +211,29 @@ class DelayedCrawlTestHandler(BaseHTTPRequestHandler):
         elapsed = time.time() - start_time
         ts_finished = self._get_timestamp()
 
-        if requested_path.split("?", 1)[0] == "/status-500":
+        clean_req_path = requested_path.split("?", 1)[0]
+        if clean_req_path == "/status-500":
             err_body = (
                 "<!DOCTYPE html><html><head><title>500 Internal Server Error</title></head>"
                 "<body><h1>500 Internal Server Error</h1><p>Simulated server failure.</p></body></html>\n"
             ).encode("utf-8")
-            self.send_response(HTTPStatus.INTERNAL_SERVER_ERROR)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(err_body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            if not is_head:
-                self.wfile.write(err_body)
+            self._send_bytes(HTTPStatus.INTERNAL_SERVER_ERROR, "text/html; charset=utf-8", err_body, is_head)
             print(f"[{ts_finished}] [{thread_name}] RESPONSE: 500 INTERNAL SERVER ERROR for {requested_path} (elapsed: {elapsed:.3f}s)", flush=True)
+            return
+
+        if clean_req_path == "/robots.txt":
+            robots_body = "User-agent: *\nDisallow: /robots-blocked.html\n".encode("utf-8")
+            self._send_bytes(HTTPStatus.OK, "text/plain; charset=utf-8", robots_body, is_head)
+            print(f"[{ts_finished}] [{thread_name}] RESPONSE: 200 OK for {requested_path} [robots.txt, {len(robots_body)} bytes] (elapsed: {elapsed:.3f}s)", flush=True)
+            return
+
+        if clean_req_path == "/robots-blocked.html":
+            blocked_body = (
+                "<!DOCTYPE html><html><head><title>Robots Blocked Test Page</title></head>"
+                "<body><h1>Robots Blocked</h1><p>This route is disallowed by /robots.txt.</p></body></html>\n"
+            ).encode("utf-8")
+            self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", blocked_body, is_head)
+            print(f"[{ts_finished}] [{thread_name}] RESPONSE: 200 OK for {requested_path} [robots-blocked.html, {len(blocked_body)} bytes] (elapsed: {elapsed:.3f}s)", flush=True)
             return
 
         filename, body = self._resolve_page(requested_path)
@@ -226,25 +246,12 @@ class DelayedCrawlTestHandler(BaseHTTPRequestHandler):
                 f"<p>The requested URL {html.escape(requested_path)} does not exist on this test server.</p>"
                 "</body></html>\n"
             ).encode("utf-8")
-            self.send_response(HTTPStatus.NOT_FOUND)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(not_found_msg)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            if not is_head:
-                self.wfile.write(not_found_msg)
+            self._send_bytes(HTTPStatus.NOT_FOUND, "text/html; charset=utf-8", not_found_msg, is_head)
             print(f"[{ts_finished}] [{thread_name}] RESPONSE: 404 NOT FOUND for {requested_path} (elapsed: {elapsed:.3f}s)", flush=True)
             return
 
         # 200 OK
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-
-        if not is_head:
-            self.wfile.write(body)
+        self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", body, is_head)
 
         print(f"[{ts_finished}] [{thread_name}] RESPONSE: 200 OK for {requested_path} [{filename}, {len(body)} bytes] (elapsed: {elapsed:.3f}s)", flush=True)
 

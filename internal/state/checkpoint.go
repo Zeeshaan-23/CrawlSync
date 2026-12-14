@@ -31,6 +31,7 @@ type CheckpointConfig struct {
 	MaxDepth       int    `json:"maxDepth"`
 	RequestTimeout string `json:"requestTimeout"`
 	SameDomainOnly bool   `json:"sameDomainOnly"`
+	RespectRobots  *bool  `json:"respectRobots,omitempty"`
 	StorageDir     string `json:"storageDir,omitempty"`
 }
 

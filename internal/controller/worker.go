@@ -18,6 +18,7 @@ import (
 	"crawlsync/internal/fetcher"
 	"crawlsync/internal/parser"
 	"crawlsync/internal/state"
+	"crawlsync/internal/urlmanager"
 )
 
 // WorkerState indicates the current operational phase of a worker goroutine.
@@ -49,6 +50,7 @@ type CrawlResult struct {
 	StatusCode      int           `json:"status_code"`
 	Size            int64         `json:"size"`
 	Duration        time.Duration `json:"duration"`
+	CrawlDelay      time.Duration `json:"crawl_delay,omitempty"`
 	SavedPath       string        `json:"saved_path"`
 	DiscoveredLinks []string      `json:"discovered_links"`
 	Error           error         `json:"error"`
@@ -59,10 +61,12 @@ type CrawlResult struct {
 // Thread Pool pattern: Reusable worker threads avoid the overhead of continuous thread creation
 // and destruction. The pool bounds CPU and memory consumption to a predictable limit.
 type WorkerPool struct {
-	workerCount int
-	fetcher     *fetcher.Fetcher
-	storageDir  string
-	sameDomain  bool
+	workerCount   int
+	fetcher       *fetcher.Fetcher
+	robotsCache   *fetcher.RobotsCache
+	respectRobots bool
+	storageDir    string
+	sameDomain    bool
 
 	mu      sync.RWMutex
 	workers []WorkerInfo
@@ -98,6 +102,12 @@ func NewWorkerPool(count int, f *fetcher.Fetcher, storageDir string, sameDomain 
 	}
 
 	return wp
+}
+
+// SetRobotsPolicy configures the pre-fetch robots.txt cache and enforcement toggle.
+func (wp *WorkerPool) SetRobotsPolicy(cache *fetcher.RobotsCache, respectRobots bool) {
+	wp.robotsCache = cache
+	wp.respectRobots = respectRobots
 }
 
 // Start launches the worker goroutines.
@@ -167,11 +177,32 @@ func (wp *WorkerPool) processJob(ctx context.Context, workerID int, job Job) Cra
 		Depth: job.Depth,
 	}
 
+	// 0. Pre-fetch RFC 9309 robots.txt compliance check (stays off Controller.Run CSP loop)
+	if wp.respectRobots && wp.robotsCache != nil {
+		decision, err := wp.robotsCache.Check(ctx, job.URL)
+		if err != nil {
+			res.Error = err
+			return res
+		}
+		res.CrawlDelay = decision.CrawlDelay
+		if !decision.Allowed {
+			reason := decision.Reason
+			if reason == "" {
+				reason = "disallowed by host policy"
+			}
+			res.Error = fmt.Errorf("%s: %s", urlmanager.RobotsBlockedErrorPrefix, reason)
+			return res
+		}
+	}
+
 	// 1. Fetch webpage (passes ctx to respect cancellation / timeouts)
 	fetchRes := wp.fetcher.Fetch(ctx, job.URL)
 	res.StatusCode = fetchRes.StatusCode
 	res.Size = fetchRes.Size
 	res.Duration = fetchRes.Duration
+	if res.CrawlDelay == 0 && fetchRes.CrawlDelay > 0 {
+		res.CrawlDelay = fetchRes.CrawlDelay
+	}
 
 	if fetchRes.Error != nil {
 		res.Error = fetchRes.Error

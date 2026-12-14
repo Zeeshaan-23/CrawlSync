@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,10 @@ import (
 
 	"crawlsync/internal/urlmanager"
 )
+
+func boolPtr(v bool) *bool {
+	return &v
+}
 
 func validTestCheckpoint() *Checkpoint {
 	now := time.Now().UTC()
@@ -591,6 +596,183 @@ func TestRecovery_Validation_MaxDepthModes(t *testing.T) {
 		err := ValidateForRecovery(cp, opts)
 		if err == nil || !strings.Contains(err.Error(), "must be >= -1") {
 			t.Fatalf("expected maxDepth < -1 error, got: %v", err)
+		}
+	})
+}
+
+func TestRecovery_RespectRobotsCheckpointCompat(t *testing.T) {
+	opts := RecoveryValidationOptions{
+		AllowLocal: false,
+		StorageDir: filepath.Join("data", "pages"),
+	}
+
+	t.Run("LegacyV1WithoutRespectRobots", func(t *testing.T) {
+		legacyJSON := `{
+  "version": 1,
+  "sessionId": "session_legacy_v1",
+  "createdAt": "2026-12-10T10:00:00Z",
+  "sequence": 1,
+  "config": {
+    "startURL": "https://example.com/",
+    "workerCount": 4,
+    "maxPages": 10,
+    "maxDepth": 2,
+    "requestTimeout": "10s",
+    "sameDomainOnly": true
+  },
+  "stats": {
+    "total_discovered": 1,
+    "pending": 0,
+    "in_progress": 0,
+    "completed": 1,
+    "failed": 0
+  },
+  "urls": [
+    {
+      "sequence": 1,
+      "url": "https://example.com/",
+      "normalized": "https://example.com/",
+      "status": "completed",
+      "depth": 0,
+      "discovered_at": "2026-12-10T10:00:00Z",
+      "updated_at": "2026-12-10T10:00:01Z",
+      "status_code": 200,
+      "saved_path": "data/pages/page_1.html"
+    }
+  ]
+}`
+		var cp Checkpoint
+		if err := json.Unmarshal([]byte(legacyJSON), &cp); err != nil {
+			t.Fatalf("json.Unmarshal legacy v1 checkpoint failed: %v", err)
+		}
+		if cp.Version != 1 {
+			t.Fatalf("Version = %d, want 1", cp.Version)
+		}
+		if cp.Config.RespectRobots != nil {
+			t.Fatalf("expected legacy v1 RespectRobots == nil, got %v", *cp.Config.RespectRobots)
+		}
+		if err := ValidateForRecovery(&cp, opts); err != nil {
+			t.Fatalf("ValidateForRecovery failed for legacy v1 checkpoint: %v", err)
+		}
+
+		tempDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tempDir, CheckpointFileName), []byte(legacyJSON), 0644); err != nil {
+			t.Fatalf("WriteFile legacy checkpoint failed: %v", err)
+		}
+		loaded, err := LoadWithFallback(tempDir, opts)
+		if err != nil {
+			t.Fatalf("LoadWithFallback failed for legacy v1 checkpoint: %v", err)
+		}
+		if loaded.Config.RespectRobots != nil {
+			t.Fatalf("expected LoadWithFallback legacy RespectRobots == nil, got %v", *loaded.Config.RespectRobots)
+		}
+	})
+
+	t.Run("ExplicitFalseRoundTripsDespiteOmitempty", func(t *testing.T) {
+		tempDir := t.TempDir()
+		cm := NewCheckpointManager(tempDir)
+		cp := validTestCheckpoint()
+		cp.Config.RespectRobots = boolPtr(false)
+
+		snap := urlmanager.Snapshot{
+			Stats:        cp.Stats,
+			URLs:         cp.URLs,
+			LastSequence: 3,
+			CapturedAt:   time.Now().UTC(),
+		}
+		if _, err := cm.Save(cp.SessionID, cp.Config, snap, cp.CumulativeElapsed); err != nil {
+			t.Fatalf("cm.Save failed: %v", err)
+		}
+
+		raw, err := os.ReadFile(filepath.Join(tempDir, CheckpointFileName))
+		if err != nil {
+			t.Fatalf("ReadFile checkpoint failed: %v", err)
+		}
+		if !strings.Contains(string(raw), `"respectRobots": false`) {
+			t.Errorf("serialized checkpoint JSON missing explicit \"respectRobots\": false:\n%s", string(raw))
+		}
+
+		loaded, err := LoadWithFallback(tempDir, opts)
+		if err != nil {
+			t.Fatalf("LoadWithFallback failed: %v", err)
+		}
+		if loaded.Config.RespectRobots == nil || *loaded.Config.RespectRobots != false {
+			t.Fatalf("expected RespectRobots == false after reload, got %v", loaded.Config.RespectRobots)
+		}
+	})
+
+	t.Run("ExplicitTrueAndRobotsBlockedStatsPersist", func(t *testing.T) {
+		tempDir := t.TempDir()
+		cm := NewCheckpointManager(tempDir)
+		now := time.Now().UTC()
+
+		cp := validTestCheckpoint()
+		cp.Config.RespectRobots = boolPtr(true)
+		cp.Stats = urlmanager.Stats{
+			TotalDiscovered: 3,
+			Pending:         1,
+			InProgress:      0,
+			Completed:       0,
+			Failed:          2,
+			RobotsBlocked:   2,
+		}
+		cp.URLs = []urlmanager.URLItem{
+			{
+				Sequence:     1,
+				URL:          "https://example.com/private",
+				Normalized:   "https://example.com/private",
+				Status:       urlmanager.StatusFailed,
+				Depth:        1,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+				ErrorMessage: urlmanager.RobotsBlockedErrorPrefix + ": disallowed by robots.txt rule",
+			},
+			{
+				Sequence:     2,
+				URL:          "https://example.com/admin",
+				Normalized:   "https://example.com/admin",
+				Status:       urlmanager.StatusFailed,
+				Depth:        1,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+				ErrorMessage: urlmanager.RobotsBlockedErrorPrefix + ": disallowed by robots.txt rule",
+			},
+			{
+				Sequence:     3,
+				URL:          "https://example.com/public",
+				Normalized:   "https://example.com/public",
+				Status:       urlmanager.StatusPending,
+				Depth:        1,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+			},
+		}
+
+		snap := urlmanager.Snapshot{
+			Stats:        cp.Stats,
+			URLs:         cp.URLs,
+			LastSequence: 3,
+			CapturedAt:   now,
+		}
+		if _, err := cm.Save(cp.SessionID, cp.Config, snap, cp.CumulativeElapsed); err != nil {
+			t.Fatalf("cm.Save failed: %v", err)
+		}
+
+		loaded, err := LoadWithFallback(tempDir, opts)
+		if err != nil {
+			t.Fatalf("LoadWithFallback failed: %v", err)
+		}
+		if loaded.Config.RespectRobots == nil || !*loaded.Config.RespectRobots {
+			t.Fatalf("expected RespectRobots == true after reload, got %v", loaded.Config.RespectRobots)
+		}
+		if loaded.Stats.RobotsBlocked != 2 || loaded.Stats.Failed != 2 {
+			t.Fatalf("loaded Stats = %+v, want Failed=2 RobotsBlocked=2", loaded.Stats)
+		}
+		if loaded.URLs[0].Status != urlmanager.StatusFailed || loaded.URLs[0].ErrorMessage != "robots.txt disallowed: disallowed by robots.txt rule" {
+			t.Fatalf("loaded URLs[0] = %+v, unexpected status/error", loaded.URLs[0])
+		}
+		if err := ValidateForRecovery(loaded, opts); err != nil {
+			t.Fatalf("ValidateForRecovery failed on loaded checkpoint: %v", err)
 		}
 	})
 }

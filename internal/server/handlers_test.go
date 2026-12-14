@@ -3,12 +3,14 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -935,5 +937,194 @@ func TestHandlers_MaxDepthZeroAndUnlimited(t *testing.T) {
 		}
 
 		_ = svc.StopCrawl()
+	})
+}
+
+func TestHandlers_RobotsComplianceAndStats(t *testing.T) {
+	var blockedHits atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/robots.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = fmt.Fprint(w, "User-agent: *\nDisallow: /blocked.html\n")
+		case "/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprint(w, `<html><body><a href="/allowed.html">Allowed</a><a href="/blocked.html">Blocked</a></body></html>`)
+		case "/allowed.html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprint(w, `<html><body>Allowed</body></html>`)
+		case "/blocked.html":
+			blockedHits.Add(1)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprint(w, `<html><body>Blocked</body></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	t.Run("OmittedRespectRobots_DefaultsTrueAndReportsRobotsBlockedStats", func(t *testing.T) {
+		blockedHits.Store(0)
+		svc, handler, _ := setupTestHandler(t)
+
+		// Idle status explicitly serializes default respect_robots:true
+		idleReq := httptest.NewRequest(http.MethodGet, "/api/crawl/status", nil)
+		idleRec := httptest.NewRecorder()
+		handler.ServeHTTP(idleRec, idleReq)
+		if idleRec.Code != http.StatusOK {
+			t.Fatalf("idle GET /api/crawl/status expected 200, got %d", idleRec.Code)
+		}
+		if !strings.Contains(idleRec.Body.String(), `"respect_robots":true`) {
+			t.Errorf("expected idle status JSON to serialize respect_robots:true, got: %s", idleRec.Body.String())
+		}
+
+		startBody := `{"url":"` + ts.URL + `/","workers":1,"max_pages":10,"max_depth":2}`
+		req := httptest.NewRequest(http.MethodPost, "/api/crawl/start", strings.NewReader(startBody))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 Accepted, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"respect_robots":true`) {
+			t.Errorf("expected start response to serialize respect_robots:true, got: %s", rec.Body.String())
+		}
+
+		statusReq := httptest.NewRequest(http.MethodGet, "/api/crawl/status", nil)
+		statusRec := httptest.NewRecorder()
+		handler.ServeHTTP(statusRec, statusReq)
+		if statusRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/crawl/status expected 200, got %d", statusRec.Code)
+		}
+		if !strings.Contains(statusRec.Body.String(), `"respect_robots":true`) {
+			t.Errorf("expected status response to serialize respect_robots:true, got: %s", statusRec.Body.String())
+		}
+
+		waitForState(t, svc, StateCompleted, 5*time.Second)
+
+		statsReq := httptest.NewRequest(http.MethodGet, "/api/crawl/stats", nil)
+		statsRec := httptest.NewRecorder()
+		handler.ServeHTTP(statsRec, statsReq)
+		if statsRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/crawl/stats expected 200, got %d: %s", statsRec.Code, statsRec.Body.String())
+		}
+		if !strings.Contains(statsRec.Body.String(), `"robots_blocked":1`) {
+			t.Errorf("expected stats JSON to contain robots_blocked:1, got: %s", statsRec.Body.String())
+		}
+
+		var statsResp struct {
+			Success bool                  `json:"success"`
+			Data    CrawlStatsResponseDTO `json:"data"`
+		}
+		if err := json.Unmarshal(statsRec.Body.Bytes(), &statsResp); err != nil {
+			t.Fatalf("failed decoding stats response: %v", err)
+		}
+		if statsResp.Data.Completed != 2 || statsResp.Data.Failed != 1 || statsResp.Data.RobotsBlocked != 1 {
+			t.Errorf("unexpected stats DTO: %+v", statsResp.Data)
+		}
+		if got := blockedHits.Load(); got != 0 {
+			t.Errorf("expected /blocked.html not to be fetched when respect_robots defaults true, got %d hits", got)
+		}
+	})
+
+	t.Run("ExplicitFalse_SerializesFalseAndFetchesBlockedPath", func(t *testing.T) {
+		blockedHits.Store(0)
+		svc, handler, _ := setupTestHandler(t)
+
+		startBody := `{"url":"` + ts.URL + `/","workers":1,"max_pages":10,"max_depth":2,"respect_robots":false}`
+		req := httptest.NewRequest(http.MethodPost, "/api/crawl/start", strings.NewReader(startBody))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 Accepted, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"respect_robots":false`) {
+			t.Errorf("expected start response to serialize respect_robots:false without omitempty drop, got: %s", rec.Body.String())
+		}
+
+		statusReq := httptest.NewRequest(http.MethodGet, "/api/crawl/status", nil)
+		statusRec := httptest.NewRecorder()
+		handler.ServeHTTP(statusRec, statusReq)
+		if statusRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/crawl/status expected 200, got %d", statusRec.Code)
+		}
+		if !strings.Contains(statusRec.Body.String(), `"respect_robots":false`) {
+			t.Errorf("expected status response to serialize respect_robots:false without omitempty drop, got: %s", statusRec.Body.String())
+		}
+
+		waitForState(t, svc, StateCompleted, 5*time.Second)
+
+		statsReq := httptest.NewRequest(http.MethodGet, "/api/crawl/stats", nil)
+		statsRec := httptest.NewRecorder()
+		handler.ServeHTTP(statsRec, statsReq)
+		if statsRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/crawl/stats expected 200, got %d: %s", statsRec.Code, statsRec.Body.String())
+		}
+		if !strings.Contains(statsRec.Body.String(), `"robots_blocked":0`) {
+			t.Errorf("expected stats JSON to contain robots_blocked:0 without omitempty drop, got: %s", statsRec.Body.String())
+		}
+
+		var statsResp struct {
+			Success bool                  `json:"success"`
+			Data    CrawlStatsResponseDTO `json:"data"`
+		}
+		if err := json.Unmarshal(statsRec.Body.Bytes(), &statsResp); err != nil {
+			t.Fatalf("failed decoding stats response: %v", err)
+		}
+		if statsResp.Data.Completed != 3 || statsResp.Data.Failed != 0 || statsResp.Data.RobotsBlocked != 0 {
+			t.Errorf("unexpected stats DTO: %+v", statsResp.Data)
+		}
+		if got := blockedHits.Load(); got != 1 {
+			t.Errorf("expected /blocked.html to be fetched once when respect_robots=false, got %d hits", got)
+		}
+	})
+
+	t.Run("AllowLocalInClientPayload_RejectedWith400InvalidJSON", func(t *testing.T) {
+		_, handler, _ := setupTestHandler(t)
+
+		badBody := `{"url":"` + ts.URL + `/","respect_robots":false,"allow_local":true}`
+		req := httptest.NewRequest(http.MethodPost, "/api/crawl/start", strings.NewReader(badBody))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for allow_local field, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var errResp APIErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("failed decoding error response: %v", err)
+		}
+		if errResp.Success {
+			t.Errorf("expected success=false")
+		}
+		if errResp.Error.Code != "INVALID_JSON" {
+			t.Errorf("expected error code INVALID_JSON, got %q", errResp.Error.Code)
+		}
+		if !strings.Contains(errResp.Error.Message, "unknown field") {
+			t.Errorf("expected unknown field error message, got %q", errResp.Error.Message)
+		}
+
+		// Invalid type for respect_robots is also rejected cleanly with 400 INVALID_JSON
+		badTypeBody := `{"url":"` + ts.URL + `/","respect_robots":"false"}`
+		typeReq := httptest.NewRequest(http.MethodPost, "/api/crawl/start", strings.NewReader(badTypeBody))
+		typeReq.Header.Set("Content-Type", "application/json")
+		typeRec := httptest.NewRecorder()
+		handler.ServeHTTP(typeRec, typeReq)
+
+		if typeRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for non-bool respect_robots, got %d: %s", typeRec.Code, typeRec.Body.String())
+		}
+		var typeErrResp APIErrorResponse
+		if err := json.Unmarshal(typeRec.Body.Bytes(), &typeErrResp); err != nil {
+			t.Fatalf("failed decoding type error response: %v", err)
+		}
+		if typeErrResp.Error.Code != "INVALID_JSON" {
+			t.Errorf("expected error code INVALID_JSON for non-bool respect_robots, got %q", typeErrResp.Error.Code)
+		}
 	})
 }

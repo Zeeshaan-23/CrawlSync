@@ -115,7 +115,21 @@ def check_mock_site_health(root_dir: str, port: int) -> None:
         assert err.code == 500, f"Expected 500, got {err.code}"
         ct = err.headers.get("Content-Type", "")
         assert "text/html" in ct, f"Expected text/html Content-Type for 500, got {ct!r}"
-    print("  PASS: 37 HTML pages -> 200 OK, missing route -> 404 (text/html), /status-500 -> 500 (text/html)")
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/robots.txt", timeout=5) as resp:
+        assert resp.status == 200, f"/robots.txt returned {resp.status}"
+        ct = resp.headers.get("Content-Type", "")
+        assert "text/plain" in ct, f"Expected text/plain Content-Type for /robots.txt, got {ct!r}"
+        robots_body = resp.read().decode("utf-8")
+        assert "Disallow: /robots-blocked.html" in robots_body, (
+            f"Expected 'Disallow: /robots-blocked.html' in /robots.txt, got {robots_body!r}"
+        )
+
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/robots-blocked.html", timeout=5) as resp:
+        assert resp.status == 200, f"/robots-blocked.html returned {resp.status}"
+        ct = resp.headers.get("Content-Type", "")
+        assert "text/html" in ct, f"Expected text/html Content-Type for /robots-blocked.html, got {ct!r}"
+
+    print("  PASS: 37 HTML pages -> 200 OK, missing route -> 404 (text/html), /status-500 -> 500 (text/html), /robots.txt -> 200 (text/plain), /robots-blocked.html -> 200 (text/html)")
 
 
 def check_full_cli_crawl(binary: str, port: int, work_dir: str, strict_http_errors: bool) -> None:
@@ -229,6 +243,90 @@ def check_strict_http_500(binary: str, port: int, work_dir: str) -> None:
     print("  PASS: /status-500 marked failed (status_code=500) with 0 saved HTML files")
 
 
+def check_robots_compliance(binary: str, port: int, work_dir: str) -> None:
+    print("[3c/4] Verifying RFC 9309 robots.txt compliance (default block & -ignore-robots)...")
+    cases = [
+        {
+            "name": "default-block",
+            "extra_flags": [],
+            "expected_status": "failed",
+            "expected_respect_robots": True,
+            "expected_robots_blocked": 1,
+            "expected_saved_html": 0,
+            "expected_status_code": None,
+            "expected_error_prefix": "robots.txt disallowed",
+        },
+        {
+            "name": "ignore-robots",
+            "extra_flags": ["-ignore-robots"],
+            "expected_status": "completed",
+            "expected_respect_robots": False,
+            "expected_robots_blocked": 0,
+            "expected_saved_html": 1,
+            "expected_status_code": 200,
+            "expected_error_prefix": None,
+        },
+    ]
+
+    for case in cases:
+        pages_dir = os.path.join(work_dir, f"robots_{case['name']}_pages")
+        cp_dir = os.path.join(work_dir, f"robots_{case['name']}_cp")
+        os.makedirs(pages_dir, exist_ok=True)
+        os.makedirs(cp_dir, exist_ok=True)
+
+        cmd = [
+            binary,
+            "-url", f"http://127.0.0.1:{port}/robots-blocked.html",
+            "-max-pages", "1",
+            "-allow-local",
+            "-dir", pages_dir,
+            "-checkpoint-dir", cp_dir,
+            *case["extra_flags"],
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        assert res.returncode == 0, (
+            f"Robots crawl ({case['name']}) failed ({res.returncode}):\n{res.stdout}\n{res.stderr}"
+        )
+
+        cp_path = os.path.join(cp_dir, "checkpoint.json")
+        assert os.path.isfile(cp_path), f"checkpoint.json was not created for robots {case['name']}"
+        with open(cp_path, "r", encoding="utf-8") as f:
+            cp = json.load(f)
+
+        urls = cp.get("urls", [])
+        assert len(urls) == 1, f"[{case['name']}] Expected 1 URL record, got {len(urls)}"
+        assert urls[0].get("status") == case["expected_status"], (
+            f"[{case['name']}] Expected status={case['expected_status']!r}, got {urls[0].get('status')!r}"
+        )
+        if case["expected_error_prefix"] is not None:
+            err_msg = urls[0].get("error_message", "")
+            assert err_msg.startswith(case["expected_error_prefix"]), (
+                f"[{case['name']}] Expected error_message prefix {case['expected_error_prefix']!r}, got {err_msg!r}"
+            )
+        if case["expected_status_code"] is not None:
+            assert urls[0].get("status_code") == case["expected_status_code"], (
+                f"[{case['name']}] Expected status_code={case['expected_status_code']}, got {urls[0].get('status_code')!r}"
+            )
+
+        assert cp.get("stats", {}).get("robots_blocked") == case["expected_robots_blocked"], (
+            f"[{case['name']}] Expected stats.robots_blocked={case['expected_robots_blocked']}, got {cp.get('stats', {})}"
+        )
+        assert cp.get("config", {}).get("respectRobots") is case["expected_respect_robots"], (
+            f"[{case['name']}] Expected config.respectRobots={case['expected_respect_robots']}, got {cp.get('config', {})}"
+        )
+        expected_line = f"Robots Blocked:  {case['expected_robots_blocked']}"
+        assert expected_line in res.stdout, (
+            f"[{case['name']}] Expected {expected_line!r} in CLI stdout:\n{res.stdout}"
+        )
+
+        saved_html = glob.glob(os.path.join(pages_dir, "**", "*.html"), recursive=True)
+        assert len(saved_html) == case["expected_saved_html"], (
+            f"[{case['name']}] Expected {case['expected_saved_html']} saved .html files, found {saved_html}"
+        )
+
+    print("  PASS: /robots-blocked.html blocked by default (robots_blocked=1, 0 files) and fetched with -ignore-robots (200, 1 file)")
+
+
 def check_server_pause_resume(binary: str, root_dir: str, work_dir: str) -> None:
     print("[4/4] Running server-mode Pause -> Checkpoint -> Resume E2E...")
     site_port = find_free_port()
@@ -332,6 +430,7 @@ def main() -> int:
             check_duplicate_detection(binary_path, port, work_dir)
             if args.strict_http_errors:
                 check_strict_http_500(binary_path, port, work_dir)
+            check_robots_compliance(binary_path, port, work_dir)
         finally:
             stop_process(mock_proc)
 

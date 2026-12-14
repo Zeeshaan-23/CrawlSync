@@ -296,6 +296,7 @@ func (h *apiHandler) handleCrawlStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req.SameDomain = dto.SameDomain
+	req.RespectRobots = dto.RespectRobots
 	if dto.Resume != nil {
 		req.Resume = *dto.Resume
 	}
@@ -320,6 +321,7 @@ func (h *apiHandler) handleCrawlStart(w http.ResponseWriter, r *http.Request) {
 		MaxPages:           sessionInfo.MaxPages,
 		MaxDepth:           sessionInfo.MaxDepth,
 		SameDomain:         sessionInfo.SameDomain,
+		RespectRobots:      sessionInfo.RespectRobots,
 		StorageDir:         sessionInfo.StorageDir,
 		CheckpointDir:      sessionInfo.CheckpointDir,
 		CheckpointInterval: sessionInfo.CheckpointInterval.String(),
@@ -341,6 +343,7 @@ func (h *apiHandler) handleCrawlStatus(w http.ResponseWriter, r *http.Request) {
 		MaxPages:          st.MaxPages,
 		MaxDepth:          st.MaxDepth,
 		SameDomain:        st.SameDomain,
+		RespectRobots:     st.RespectRobots,
 		CumulativeElapsed: st.CumulativeElapsed.Milliseconds(),
 		IsResumed:         st.IsResumed,
 		IsPaused:          st.IsPaused,
@@ -364,6 +367,7 @@ func (h *apiHandler) handleCrawlStats(w http.ResponseWriter, r *http.Request) {
 		InProgress:      stats.InProgress,
 		Completed:       stats.Completed,
 		Failed:          stats.Failed,
+		RobotsBlocked:   stats.RobotsBlocked,
 	}
 
 	writeJSON(w, http.StatusOK, resp)

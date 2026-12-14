@@ -8,14 +8,20 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"crawlsync/internal/fetcher"
 	"crawlsync/internal/state"
 	"crawlsync/internal/urlmanager"
 )
+
+func boolPtr(v bool) *bool {
+	return &v
+}
 
 func TestController_CompleteGraphCrawl(t *testing.T) {
 	tempDir, err := os.MkdirTemp("", "crawlsync_test_*")
@@ -183,6 +189,7 @@ func TestController_MaxPages_SeedOnly(t *testing.T) {
 		CheckpointInterval: 0,
 		SameDomainOnly:     true,
 		AllowLocal:         true,
+		RespectRobots:      boolPtr(false), // Isolate page-cap assertion from /robots.txt pre-fetch
 	}
 
 	mgr := urlmanager.NewManager()
@@ -2025,5 +2032,423 @@ func TestController_MaxDepthModes(t *testing.T) {
 					tc.maxDepth, stats.TotalDiscovered, stats.Completed, tc.wantDiscovered, tc.wantCompleted)
 			}
 		})
+	}
+}
+
+func TestController_RobotsCompliance(t *testing.T) {
+	t.Run("DefaultBlocked", func(t *testing.T) {
+		tempDir := t.TempDir()
+
+		var robotsHits atomic.Int64
+		var blockedHits atomic.Int64
+		var allowedHits atomic.Int64
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/robots.txt":
+				robotsHits.Add(1)
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = fmt.Fprint(w, "User-agent: *\nDisallow: /blocked.html\nCrawl-delay: 2\n")
+			case "/":
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = fmt.Fprint(w, `<html><body><a href="/allowed.html">Allowed</a><a href="/blocked.html">Blocked</a></body></html>`)
+			case "/allowed.html":
+				allowedHits.Add(1)
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = fmt.Fprint(w, `<html><body>Allowed</body></html>`)
+			case "/blocked.html":
+				blockedHits.Add(1)
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = fmt.Fprint(w, `<html><body>Blocked</body></html>`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := Config{
+			StartURL:       ts.URL + "/",
+			WorkerCount:    2,
+			MaxPages:       10,
+			MaxDepth:       2,
+			RequestTimeout: 2 * time.Second,
+			StorageDir:     filepath.Join(tempDir, "pages"),
+			CheckpointDir:  filepath.Join(tempDir, "checkpoints"),
+			SameDomainOnly: true,
+			AllowLocal:     true,
+			// RespectRobots intentionally left nil to verify default true
+		}
+
+		if !cfg.EffectiveRespectRobots() {
+			t.Fatal("expected EffectiveRespectRobots() to default to true when nil")
+		}
+
+		mgr := urlmanager.NewManager()
+		ctrl, err := NewController(cfg, mgr)
+		if err != nil {
+			t.Fatalf("NewController failed: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		if err := ctrl.Run(ctx); err != nil {
+			t.Fatalf("ctrl.Run failed: %v", err)
+		}
+
+		stats := mgr.GetStats()
+		if stats.TotalDiscovered != 3 || stats.Completed != 2 || stats.Failed != 1 || stats.RobotsBlocked != 1 {
+			t.Errorf("unexpected stats: %+v (want TotalDiscovered=3, Completed=2, Failed=1, RobotsBlocked=1)", stats)
+		}
+		if got := blockedHits.Load(); got != 0 {
+			t.Errorf("expected 0 origin requests to /blocked.html, got %d", got)
+		}
+		if got := allowedHits.Load(); got != 1 {
+			t.Errorf("expected 1 origin request to /allowed.html, got %d", got)
+		}
+		if got := robotsHits.Load(); got != 1 {
+			t.Errorf("expected singleflight-coalesced 1 request to /robots.txt, got %d", got)
+		}
+
+		blockedNorm, _ := urlmanager.NormalizeURL(ts.URL + "/blocked.html")
+		item, ok := mgr.GetStatus(blockedNorm)
+		if !ok {
+			t.Fatalf("expected /blocked.html in URLManager")
+		}
+		if item.Status != urlmanager.StatusFailed {
+			t.Errorf("blocked URL status = %s, want %s", item.Status, urlmanager.StatusFailed)
+		}
+		if item.StatusCode != 0 {
+			t.Errorf("blocked URL status_code = %d, want 0", item.StatusCode)
+		}
+		if !strings.HasPrefix(item.ErrorMessage, urlmanager.RobotsBlockedErrorPrefix) {
+			t.Errorf("blocked URL error = %q, want prefix %q", item.ErrorMessage, urlmanager.RobotsBlockedErrorPrefix)
+		}
+
+		entries, err := os.ReadDir(cfg.StorageDir)
+		if err != nil {
+			t.Fatalf("failed reading storage dir: %v", err)
+		}
+		if len(entries) != 2 {
+			t.Errorf("expected 2 saved files (/ and /allowed.html), got %d", len(entries))
+		}
+
+		cp, err := state.Load(filepath.Join(cfg.CheckpointDir, state.CheckpointFileName))
+		if err != nil {
+			t.Fatalf("failed loading checkpoint: %v", err)
+		}
+		if cp.Config.RespectRobots == nil || !*cp.Config.RespectRobots {
+			t.Errorf("checkpoint Config.RespectRobots = %v, want *true", cp.Config.RespectRobots)
+		}
+		if cp.Stats.RobotsBlocked != 1 || cp.Stats.Failed != 1 {
+			t.Errorf("checkpoint stats mismatch: %+v", cp.Stats)
+		}
+	})
+
+	t.Run("ExplicitOptOut", func(t *testing.T) {
+		tempDir := t.TempDir()
+
+		var robotsHits atomic.Int64
+		var blockedHits atomic.Int64
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/robots.txt":
+				robotsHits.Add(1)
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = fmt.Fprint(w, "User-agent: *\nDisallow: /blocked.html\n")
+			case "/":
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = fmt.Fprint(w, `<html><body><a href="/blocked.html">Blocked</a></body></html>`)
+			case "/blocked.html":
+				blockedHits.Add(1)
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = fmt.Fprint(w, `<html><body>Fetched via opt-out</body></html>`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := Config{
+			StartURL:       ts.URL + "/",
+			WorkerCount:    2,
+			MaxPages:       10,
+			MaxDepth:       2,
+			RequestTimeout: 2 * time.Second,
+			StorageDir:     filepath.Join(tempDir, "pages"),
+			CheckpointDir:  filepath.Join(tempDir, "checkpoints"),
+			SameDomainOnly: true,
+			AllowLocal:     true,
+			RespectRobots:  boolPtr(false),
+		}
+
+		if cfg.EffectiveRespectRobots() {
+			t.Fatal("expected EffectiveRespectRobots() to be false when RespectRobots=&false")
+		}
+
+		mgr := urlmanager.NewManager()
+		ctrl, err := NewController(cfg, mgr)
+		if err != nil {
+			t.Fatalf("NewController failed: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		if err := ctrl.Run(ctx); err != nil {
+			t.Fatalf("ctrl.Run failed: %v", err)
+		}
+
+		stats := mgr.GetStats()
+		if stats.Completed != 2 || stats.Failed != 0 || stats.RobotsBlocked != 0 {
+			t.Errorf("unexpected stats: %+v (want Completed=2, Failed=0, RobotsBlocked=0)", stats)
+		}
+		if got := robotsHits.Load(); got != 0 {
+			t.Errorf("expected 0 /robots.txt requests on opt-out, got %d", got)
+		}
+		if got := blockedHits.Load(); got != 1 {
+			t.Errorf("expected 1 request to /blocked.html on opt-out, got %d", got)
+		}
+
+		cp, err := state.Load(filepath.Join(cfg.CheckpointDir, state.CheckpointFileName))
+		if err != nil {
+			t.Fatalf("failed loading checkpoint: %v", err)
+		}
+		if cp.Config.RespectRobots == nil || *cp.Config.RespectRobots {
+			t.Errorf("checkpoint Config.RespectRobots = %v, want *false", cp.Config.RespectRobots)
+		}
+	})
+
+	t.Run("FiveXXFailClosed", func(t *testing.T) {
+		tempDir := t.TempDir()
+
+		var rootHits atomic.Int64
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/robots.txt":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprint(w, "upstream unavailable")
+			case "/":
+				rootHits.Add(1)
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = fmt.Fprint(w, `<html><body>Home</body></html>`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := Config{
+			StartURL:       ts.URL + "/",
+			WorkerCount:    2,
+			MaxPages:       10,
+			MaxDepth:       2,
+			RequestTimeout: 2 * time.Second,
+			StorageDir:     filepath.Join(tempDir, "pages"),
+			CheckpointDir:  filepath.Join(tempDir, "checkpoints"),
+			SameDomainOnly: true,
+			AllowLocal:     true,
+		}
+
+		mgr := urlmanager.NewManager()
+		ctrl, err := NewController(cfg, mgr)
+		if err != nil {
+			t.Fatalf("NewController failed: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		if err := ctrl.Run(ctx); err != nil {
+			t.Fatalf("ctrl.Run failed: %v", err)
+		}
+
+		stats := mgr.GetStats()
+		if stats.Completed != 0 || stats.Failed != 1 || stats.RobotsBlocked != 1 {
+			t.Errorf("unexpected stats on 503 robots.txt: %+v (want Completed=0, Failed=1, RobotsBlocked=1)", stats)
+		}
+		if got := rootHits.Load(); got != 0 {
+			t.Errorf("expected 0 requests to / when robots.txt returned 503, got %d", got)
+		}
+	})
+
+	t.Run("CrawlDelayPropagation", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			directive string
+			wantDelay time.Duration
+		}{
+			{
+				name:      "CappedAt30s",
+				directive: "Crawl-delay: 120",
+				wantDelay: 30 * time.Second,
+			},
+			{
+				name:      "Fractional500ms",
+				directive: "Crawl-delay: 0.5",
+				wantDelay: 500 * time.Millisecond,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var blockedHits atomic.Int64
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/robots.txt":
+						w.Header().Set("Content-Type", "text/plain")
+						_, _ = fmt.Fprintf(w, "User-agent: *\nDisallow: /blocked\n%s\n", tc.directive)
+					case "/":
+						w.Header().Set("Content-Type", "text/html; charset=utf-8")
+						_, _ = fmt.Fprint(w, `<html><body>OK</body></html>`)
+					case "/blocked":
+						blockedHits.Add(1)
+						w.Header().Set("Content-Type", "text/html; charset=utf-8")
+						_, _ = fmt.Fprint(w, `<html><body>Blocked</body></html>`)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer ts.Close()
+
+				f := fetcher.New(fetcher.Config{
+					Timeout:        2 * time.Second,
+					AllowLocal:     true,
+					SameDomainOnly: true,
+				})
+				rc := fetcher.NewRobotsCache(fetcher.RobotsConfig{
+					Timeout:    2 * time.Second,
+					AllowLocal: true,
+					Transport:  f.Transport(),
+				})
+				defer rc.Close()
+
+				wp := NewWorkerPool(1, f, t.TempDir(), true)
+				wp.SetRobotsPolicy(rc, true)
+
+				start := time.Now()
+				res := wp.processJob(context.Background(), 1, Job{URL: ts.URL + "/", Depth: 0})
+				elapsed := time.Since(start)
+
+				if res.Error != nil {
+					t.Fatalf("processJob(/) error = %v", res.Error)
+				}
+				if res.StatusCode != http.StatusOK {
+					t.Errorf("StatusCode = %d, want 200", res.StatusCode)
+				}
+				if res.CrawlDelay != tc.wantDelay {
+					t.Errorf("CrawlDelay = %v, want %v", res.CrawlDelay, tc.wantDelay)
+				}
+				if elapsed >= 500*time.Millisecond {
+					t.Errorf("worker slept on CrawlDelay: processJob took %v (want < 500ms)", elapsed)
+				}
+
+				blockedStart := time.Now()
+				blockedRes := wp.processJob(context.Background(), 1, Job{URL: ts.URL + "/blocked", Depth: 1})
+				blockedElapsed := time.Since(blockedStart)
+
+				if blockedRes.Error == nil || !strings.HasPrefix(blockedRes.Error.Error(), urlmanager.RobotsBlockedErrorPrefix) {
+					t.Fatalf("blocked processJob error = %v, want prefix %q", blockedRes.Error, urlmanager.RobotsBlockedErrorPrefix)
+				}
+				if blockedRes.StatusCode != 0 || blockedRes.SavedPath != "" {
+					t.Errorf("expected StatusCode=0 and SavedPath=\"\" on disallow, got code=%d path=%q", blockedRes.StatusCode, blockedRes.SavedPath)
+				}
+				if blockedRes.CrawlDelay != tc.wantDelay {
+					t.Errorf("blocked CrawlDelay = %v, want %v", blockedRes.CrawlDelay, tc.wantDelay)
+				}
+				if blockedElapsed >= 500*time.Millisecond {
+					t.Errorf("worker slept on blocked CrawlDelay: took %v (want < 500ms)", blockedElapsed)
+				}
+				if got := blockedHits.Load(); got != 0 {
+					t.Errorf("expected 0 origin fetches for /blocked, got %d", got)
+				}
+			})
+		}
+	})
+}
+
+func TestController_RobotsCancellationPreservesInProgress(t *testing.T) {
+	tempDir := t.TempDir()
+
+	robotsStarted := make(chan struct{})
+	var robotsOnce sync.Once
+	var rootHits atomic.Int64
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/robots.txt" {
+			robotsOnce.Do(func() { close(robotsStarted) })
+			<-r.Context().Done()
+			return
+		}
+		rootHits.Add(1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<html><body>Home</body></html>`)
+	}))
+	defer ts.Close()
+
+	cfg := Config{
+		StartURL:       ts.URL + "/",
+		WorkerCount:    2,
+		MaxPages:       5,
+		MaxDepth:       2,
+		RequestTimeout: 5 * time.Second,
+		StorageDir:     filepath.Join(tempDir, "pages"),
+		CheckpointDir:  filepath.Join(tempDir, "checkpoints"),
+		SameDomainOnly: true,
+		AllowLocal:     true,
+	}
+
+	mgr := urlmanager.NewManager()
+	ctrl, err := NewController(cfg, mgr)
+	if err != nil {
+		t.Fatalf("NewController failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runErrChan := make(chan error, 1)
+	go func() {
+		runErrChan <- ctrl.Run(ctx)
+	}()
+
+	select {
+	case <-robotsStarted:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for /robots.txt fetch to start")
+	}
+
+	cancelStart := time.Now()
+	cancel()
+
+	select {
+	case runErr := <-runErrChan:
+		if !errors.Is(runErr, context.Canceled) {
+			t.Errorf("expected context.Canceled, got %v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("controller did not abort hung /robots.txt fetch before RequestTimeout")
+	}
+
+	if shutdownElapsed := time.Since(cancelStart); shutdownElapsed >= time.Second {
+		t.Errorf("shutdown took %v, expected immediate cancellation well under RequestTimeout (5s)", shutdownElapsed)
+	}
+
+	if got := rootHits.Load(); got != 0 {
+		t.Errorf("expected 0 requests to / while /robots.txt hung, got %d", got)
+	}
+
+	stats := mgr.GetStats()
+	if stats.InProgress != 1 || stats.RobotsBlocked != 0 || stats.Failed != 0 || stats.Completed != 0 {
+		t.Errorf("unexpected stats after /robots.txt cancellation: %+v (want InProgress=1, RobotsBlocked=0, Failed=0, Completed=0)", stats)
+	}
+
+	cp, err := state.Load(filepath.Join(cfg.CheckpointDir, state.CheckpointFileName))
+	if err != nil {
+		t.Fatalf("failed loading shutdown checkpoint: %v", err)
+	}
+	if cp.Stats.InProgress != 1 || cp.Stats.RobotsBlocked != 0 || cp.Stats.Failed != 0 {
+		t.Errorf("unexpected checkpoint stats after /robots.txt cancellation: %+v", cp.Stats)
 	}
 }
