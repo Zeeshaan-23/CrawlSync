@@ -14,7 +14,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 1: Fetcher Correctness & SSRF Hardening** - Classify HTTP status codes accurately and close proxy, redirect, and IPv6 recovery SSRF gaps
 - [x] **Phase 2: RFC 9309 robots.txt Compliance** - Fetch, cache, and enforce per-host `robots.txt` Allow/Disallow rules and `Crawl-delay` directives (completed 2026-12-14)
-- [ ] **Phase 3: Per-Domain Rate Limiting & Retry/Backoff Scheduler** - Replace flat job queues with a non-blocking `HostFrontier` for per-domain pacing and checkpointed retries
+- [x] **Phase 3: Per-Domain Rate Limiting & Retry/Backoff Scheduler** - Replace flat job queues with a non-blocking `HostFrontier` for per-domain pacing and checkpointed retries (completed 2026-12-19)
 - [ ] **Phase 4: Distributed Interfaces & Storage Decoupling** - Extract `Frontier`, `URLStore`, and `SessionStore` interfaces and shard downloaded HTML storage by hash prefix
 - [ ] **Phase 5: Distributed Crawling Architecture** - Scale out to a host-partitioned Coordinator and stateless Worker topology with leases and cluster observability
 
@@ -68,7 +68,27 @@ Plans:
   1. `Controller.Run` dispatches only ready hosts from a single-owner `HostFrontier` (per-host queues, cooldown min-heap, and `politenessTimer`) so slow or cooling-down domains never block unrelated domains or `Pause()`/`Stop()` responsiveness.
   2. Per-domain token-bucket rate limiting (`golang.org/x/time/rate`) ensures `1–20` concurrent workers never exceed a host's configured or `Crawl-delay`-derived request rate.
   3. Transient errors (`429`, `502`, `503`, `504`, network timeouts) are rescheduled with `Retry-After` honoring and capped full-jitter exponential backoff, with `RetryCount` and `NextRetryAt` persisted across checkpoint and recovery.
-**Plans**: 2/2 plans complete (01-01, 01-02) — Verified PASS (2026-12-12)
+**Plans**: 7/7 plans complete
+
+Plans:
+**Wave 1**
+- [x] 03-01-PLAN.md — `golang.org/x/time` dependency, `Fetcher` `Retry-After` parsing, and transient timeout/network classification (`SCHED-02`, `SCHED-03`)
+- [x] 03-02-PLAN.md — `URLManager` `StatusRetrying`/`RetryCount`/`NextRetryAt` lifecycle and `state` v1-compatible checkpoint/recovery (`SCHED-02`, `SCHED-03`)
+
+**Wave 2** *(blocked on Wave 1 `03-01`)*
+- [x] 03-03-PLAN.md — `BackoffPolicy`, `WorkerPool` retry metadata propagation, and single-owner `HostFrontier` (`SCHED-01`, `SCHED-02`, `SCHED-03`)
+
+**Wave 3** *(blocked on Wave 1 `03-02` and Wave 2 `03-03`)*
+- [x] 03-04-PLAN.md — `Controller.Run` `HostFrontier` + `politenessTimer` integration, pause-freeze shifting, and recovery tests (`SCHED-01`, `SCHED-02`, `SCHED-03`)
+
+**Wave 4** *(blocked on Wave 3 `03-04`)*
+- [x] 03-05-PLAN.md — Server REST DTOs, `CrawlerService` precedence/validation, `/api/urls?status=retrying`, and HTTP tests (`SCHED-02`, `SCHED-03`)
+
+**Wave 5** *(blocked on Wave 4 `03-05`)*
+- [x] 03-06-PLAN.md — Embedded dashboard UI updates for `Retrying` card, 5-slice chart, URL metadata, and zero-safe modal inputs (`SCHED-02`, `SCHED-03`)
+
+**Wave 6** *(blocked on Waves 4–5)*
+- [x] 03-07-PLAN.md — CLI `-domain-delay`/`-max-retries` flags, mock-site `/flaky-503` & `/rate-limited-429` routes, and E2E CI verification (`SCHED-01`, `SCHED-02`, `SCHED-03`)
 
 ### Phase 4: Distributed Interfaces & Storage Decoupling
 **Goal**: Single-node scheduling, URL deduplication, session state, and page storage are decoupled behind clean Go interfaces and scalable disk sharding with full race-free parity.
@@ -100,6 +120,6 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5
 |-------|----------------|--------|-----------|
 | 1. Fetcher Correctness & SSRF Hardening | 0/TBD | Not started | - |
 | 2. RFC 9309 robots.txt Compliance | 5/5 | Complete    | 2026-12-14 |
-| 3. Per-Domain Rate Limiting & Retry/Backoff Scheduler | 0/TBD | Not started | - |
+| 3. Per-Domain Rate Limiting & Retry/Backoff Scheduler | 7/7 | Complete    | 2026-12-19 |
 | 4. Distributed Interfaces & Storage Decoupling | 0/TBD | Not started | - |
 | 5. Distributed Crawling Architecture | 0/TBD | Not started | - |

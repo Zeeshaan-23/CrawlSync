@@ -20,9 +20,9 @@ Requirements for completing the single-node polite/resilient crawler and transit
 
 ### Rate Limiting & Retry Resilience
 
-- [ ] **SCHED-01**: `Controller.Run` replaces flat `pendingJobs` with a single-owner `HostFrontier` (per-host queues + cooldown min-heap + `politenessTimer`) so per-domain pacing never blocks `Pause()`/`Stop()` or unrelated domains
-- [ ] **SCHED-02**: Per-domain token-bucket rate limiting (`golang.org/x/time/rate`) prevents concurrent workers (`1–20`) from hammering a single host
-- [ ] **SCHED-03**: Transient errors (`429`, `502`, `503`, `504`, network timeouts) are retried with `Retry-After` honoring and capped full-jitter exponential backoff, with `RetryCount`/`NextRetryAt` persisted in checkpoints
+- [x] **SCHED-01**: `Controller.Run` replaces flat `pendingJobs` with a single-owner `HostFrontier` (per-host queues + cooldown min-heap + `politenessTimer`) so per-domain pacing never blocks `Pause()`/`Stop()` or unrelated domains
+- [x] **SCHED-02**: Per-domain token-bucket rate limiting (`golang.org/x/time/rate`) prevents concurrent workers (`1–20`) from hammering a single host
+- [x] **SCHED-03**: Transient errors (`429`, `502`, `503`, `504`, network timeouts) are retried with `Retry-After` honoring and capped full-jitter exponential backoff, with `RetryCount`/`NextRetryAt` persisted in checkpoints
 
 ### Distributed Preparation & Architecture
 
@@ -62,9 +62,9 @@ Which phases cover which requirements. Updated during roadmap creation.
 | FETCH-03 | Phase 1 | Complete |
 | POLITE-01 | Phase 2 | Complete |
 | POLITE-02 | Phase 2 | Complete |
-| SCHED-01 | Phase 3 | Pending |
-| SCHED-02 | Phase 3 | Pending |
-| SCHED-03 | Phase 3 | Pending |
+| SCHED-01 | Phase 3 | Complete |
+| SCHED-02 | Phase 3 | Complete |
+| SCHED-03 | Phase 3 | Complete |
 | PREP-01 | Phase 4 | Pending |
 | PREP-02 | Phase 4 | Pending |
 | DIST-01 | Phase 5 | Pending |
