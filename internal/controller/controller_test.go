@@ -23,6 +23,14 @@ func boolPtr(v bool) *bool {
 	return &v
 }
 
+func durationPtr(d time.Duration) *time.Duration {
+	return &d
+}
+
+func intPtr(v int) *int {
+	return &v
+}
+
 func TestController_CompleteGraphCrawl(t *testing.T) {
 	tempDir, err := os.MkdirTemp("", "crawlsync_test_*")
 	if err != nil {
@@ -689,7 +697,7 @@ func TestController_HandleCrawlResult_DrainPolicy(t *testing.T) {
 	_, interruptedNorm, _ := mgr.TrySchedule("https://example.com/interrupted", 1)
 	_ = mgr.MarkInProgress(interruptedNorm)
 
-	var pendingJobs []Job
+	frontier := NewHostFrontier(0, false, 1)
 
 	// 1. Process successful result in shutdown/drain mode (allowNewPending = false)
 	successRes := CrawlResult{
@@ -702,7 +710,7 @@ func TestController_HandleCrawlResult_DrainPolicy(t *testing.T) {
 		DiscoveredLinks: []string{"https://example.com/child_from_drain"},
 		Error:           nil,
 	}
-	ctrl.handleCrawlResult(successRes, &pendingJobs, false)
+	ctrl.handleCrawlResult(successRes, frontier, false)
 
 	// Parent must be completed with metadata
 	item, ok := mgr.GetStatus(parentNorm)
@@ -720,9 +728,9 @@ func TestController_HandleCrawlResult_DrainPolicy(t *testing.T) {
 		t.Errorf("expected child to be pending in URLManager, got %v", childItem)
 	}
 
-	// But pendingJobs slice must NOT have been appended to (no new jobs during shutdown)
-	if len(pendingJobs) != 0 {
-		t.Errorf("expected pendingJobs to be empty when allowNewPending is false, got %d", len(pendingJobs))
+	// But HostFrontier must NOT have been enqueued into (no new jobs during shutdown)
+	if frontier.Len() != 0 {
+		t.Errorf("expected frontier to be empty when allowNewPending is false, got %d", frontier.Len())
 	}
 
 	// 2. Process interrupted result
@@ -731,7 +739,7 @@ func TestController_HandleCrawlResult_DrainPolicy(t *testing.T) {
 		Depth: 1,
 		Error: context.Canceled,
 	}
-	ctrl.handleCrawlResult(interruptedRes, &pendingJobs, false)
+	ctrl.handleCrawlResult(interruptedRes, frontier, false)
 
 	// Interrupted URL must remain in_progress
 	itemInterrupted, ok := mgr.GetStatus(interruptedNorm)
@@ -2451,4 +2459,620 @@ func TestController_RobotsCancellationPreservesInProgress(t *testing.T) {
 	if cp.Stats.InProgress != 1 || cp.Stats.RobotsBlocked != 0 || cp.Stats.Failed != 0 {
 		t.Errorf("unexpected checkpoint stats after /robots.txt cancellation: %+v", cp.Stats)
 	}
+}
+
+func TestController_ConfigEffectiveDefaults(t *testing.T) {
+	if got := (Config{}).EffectiveDomainDelay(); got != DefaultDomainDelay {
+		t.Errorf("nil DomainDelay EffectiveDomainDelay() = %v, want %v", got, DefaultDomainDelay)
+	}
+	if got := (Config{DomainDelay: durationPtr(-10 * time.Millisecond)}).EffectiveDomainDelay(); got != 0 {
+		t.Errorf("negative DomainDelay EffectiveDomainDelay() = %v, want 0", got)
+	}
+	if got := (Config{DomainDelay: durationPtr(0)}).EffectiveDomainDelay(); got != 0 {
+		t.Errorf("zero DomainDelay EffectiveDomainDelay() = %v, want 0", got)
+	}
+	if got := (Config{DomainDelay: durationPtr(250 * time.Millisecond)}).EffectiveDomainDelay(); got != 250*time.Millisecond {
+		t.Errorf("positive DomainDelay EffectiveDomainDelay() = %v, want 250ms", got)
+	}
+
+	if got := (Config{}).EffectiveMaxRetries(); got != DefaultMaxRetries {
+		t.Errorf("nil MaxRetries EffectiveMaxRetries() = %d, want %d", got, DefaultMaxRetries)
+	}
+	if got := (Config{MaxRetries: intPtr(-2)}).EffectiveMaxRetries(); got != 0 {
+		t.Errorf("negative MaxRetries EffectiveMaxRetries() = %d, want 0", got)
+	}
+	if got := (Config{MaxRetries: intPtr(0)}).EffectiveMaxRetries(); got != 0 {
+		t.Errorf("zero MaxRetries EffectiveMaxRetries() = %d, want 0", got)
+	}
+	if got := (Config{MaxRetries: intPtr(5)}).EffectiveMaxRetries(); got != 5 {
+		t.Errorf("positive MaxRetries EffectiveMaxRetries() = %d, want 5", got)
+	}
+}
+
+func TestController_RatePacingAndCrawlDelay(t *testing.T) {
+	t.Run("UserDelayAndBurst", func(t *testing.T) {
+		tempDir := t.TempDir()
+
+		var reqCount atomic.Int64
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqCount.Add(1)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			if r.URL.Path == "/" {
+				_, _ = fmt.Fprint(w, `<html><body><a href="/p1">1</a><a href="/p2">2</a><a href="/p3">3</a><a href="/p4">4</a></body></html>`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `<html><body>Page</body></html>`)
+		}))
+		defer ts.Close()
+
+		cfg := Config{
+			StartURL:       ts.URL + "/",
+			WorkerCount:    4,
+			MaxPages:       10,
+			MaxDepth:       2,
+			RequestTimeout: 2 * time.Second,
+			StorageDir:     filepath.Join(tempDir, "pages"),
+			CheckpointDir:  filepath.Join(tempDir, "checkpoints"),
+			SameDomainOnly: true,
+			AllowLocal:     true,
+			RespectRobots:  boolPtr(false),
+			DomainDelay:    durationPtr(120 * time.Millisecond),
+		}
+
+		mgr := urlmanager.NewManager()
+		ctrl, err := NewController(cfg, mgr)
+		if err != nil {
+			t.Fatalf("NewController failed: %v", err)
+		}
+
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		if err := ctrl.Run(ctx); err != nil {
+			t.Fatalf("ctrl.Run failed: %v", err)
+		}
+		elapsed := time.Since(start)
+
+		stats := mgr.GetStats()
+		if stats.Completed != 5 || stats.Failed != 0 || stats.Pending != 0 {
+			t.Fatalf("unexpected stats: %+v (want Completed=5, Failed=0, Pending=0)", stats)
+		}
+		if got := reqCount.Load(); got != 5 {
+			t.Errorf("total requests = %d, want 5", got)
+		}
+		// WorkerCount=4 -> burst=3; 4th and 5th requests require >= 2 * 120ms spacing.
+		if elapsed < 200*time.Millisecond {
+			t.Errorf("elapsed = %v, expected >= 200ms with DomainDelay=120ms and burst=3 across 5 requests", elapsed)
+		}
+	})
+
+	t.Run("CrawlDelayCompositionVsIgnoreRobots", func(t *testing.T) {
+		runCase := func(t *testing.T, respectRobots bool, domainDelay time.Duration) time.Duration {
+			t.Helper()
+			tempDir := t.TempDir()
+
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/robots.txt":
+					w.Header().Set("Content-Type", "text/plain")
+					_, _ = fmt.Fprint(w, "User-agent: *\nCrawl-delay: 0.4\n")
+				case "/":
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					_, _ = fmt.Fprint(w, `<html><body><a href="/p1">1</a><a href="/p2">2</a><a href="/p3">3</a></body></html>`)
+				default:
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					_, _ = fmt.Fprint(w, `<html><body>Page</body></html>`)
+				}
+			}))
+			defer ts.Close()
+
+			cfg := Config{
+				StartURL:       ts.URL + "/",
+				WorkerCount:    2,
+				MaxPages:       10,
+				MaxDepth:       2,
+				RequestTimeout: 2 * time.Second,
+				StorageDir:     filepath.Join(tempDir, "pages"),
+				CheckpointDir:  filepath.Join(tempDir, "checkpoints"),
+				SameDomainOnly: true,
+				AllowLocal:     true,
+				RespectRobots:  boolPtr(respectRobots),
+				DomainDelay:    durationPtr(domainDelay),
+			}
+
+			mgr := urlmanager.NewManager()
+			ctrl, err := NewController(cfg, mgr)
+			if err != nil {
+				t.Fatalf("NewController failed: %v", err)
+			}
+
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			if err := ctrl.Run(ctx); err != nil {
+				t.Fatalf("ctrl.Run failed: %v", err)
+			}
+			elapsed := time.Since(start)
+
+			stats := mgr.GetStats()
+			if stats.Completed != 4 || stats.Failed != 0 {
+				t.Fatalf("unexpected stats: %+v (want Completed=4, Failed=0)", stats)
+			}
+			return elapsed
+		}
+
+		respectElapsed := runCase(t, true, 100*time.Millisecond)
+		if respectElapsed < 350*time.Millisecond {
+			t.Errorf("RespectRobots=true with Crawl-delay=0.4s took %v, expected >= 350ms", respectElapsed)
+		}
+
+		ignoreElapsed := runCase(t, false, 0)
+		if ignoreElapsed >= 250*time.Millisecond {
+			t.Errorf("RespectRobots=false with DomainDelay=0 took %v, expected < 250ms", ignoreElapsed)
+		}
+	})
+}
+
+func TestController_NonBlockingMultiDomain(t *testing.T) {
+	tempDir := t.TempDir()
+
+	var fastBCompleted atomic.Int64
+	fastBDone := make(chan struct{})
+	var fastBOnce sync.Once
+
+	tsB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<html><body>Fast B</body></html>`)
+		if strings.HasPrefix(r.URL.Path, "/fast-b") {
+			if fastBCompleted.Add(1) == 3 {
+				fastBOnce.Do(func() { close(fastBDone) })
+			}
+		}
+	}))
+	defer tsB.Close()
+
+	var slowAHits atomic.Int64
+	var tsAURL string
+	tsA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/":
+			_, _ = fmt.Fprintf(w, `<html><body>
+				<a href="%s/slow-a">Slow A</a>
+				<a href="%s/fast-b1">Fast B1</a>
+				<a href="%s/fast-b2">Fast B2</a>
+				<a href="%s/fast-b3">Fast B3</a>
+			</body></html>`, tsAURL, tsB.URL, tsB.URL, tsB.URL)
+		case "/slow-a":
+			hit := slowAHits.Add(1)
+			if hit == 1 {
+				w.Header().Set("Retry-After", "2")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = fmt.Fprint(w, "slow down")
+				return
+			}
+			_, _ = fmt.Fprint(w, `<html><body>Recovered A</body></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tsA.Close()
+	tsAURL = tsA.URL
+
+	cfg := Config{
+		StartURL:       tsA.URL + "/",
+		WorkerCount:    4,
+		MaxPages:       10,
+		MaxDepth:       2,
+		RequestTimeout: 2 * time.Second,
+		StorageDir:     filepath.Join(tempDir, "pages"),
+		CheckpointDir:  filepath.Join(tempDir, "checkpoints"),
+		SameDomainOnly: false,
+		AllowLocal:     true,
+		RespectRobots:  boolPtr(false),
+		DomainDelay:    durationPtr(50 * time.Millisecond),
+		MaxRetries:     intPtr(1),
+	}
+
+	mgr := urlmanager.NewManager()
+	ctrl, err := NewController(cfg, mgr)
+	if err != nil {
+		t.Fatalf("NewController failed: %v", err)
+	}
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- ctrl.Run(ctx)
+	}()
+
+	select {
+	case <-fastBDone:
+		fastElapsed := time.Since(start)
+		if fastElapsed >= 600*time.Millisecond {
+			t.Errorf("tsB fast-b1..b3 took %v, expected < 600ms without blocking on tsA cooldown", fastElapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tsB fast-b1..b3 while tsA cooled down")
+	}
+
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("ctrl.Run failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for multi-domain crawl completion")
+	}
+
+	totalElapsed := time.Since(start)
+	if totalElapsed < 1700*time.Millisecond {
+		t.Errorf("total elapsed = %v, expected Retry-After: 2 wait on tsA/slow-a", totalElapsed)
+	}
+	if got := slowAHits.Load(); got != 2 {
+		t.Errorf("tsA/slow-a hits = %d, want 2", got)
+	}
+
+	stats := mgr.GetStats()
+	if stats.Completed != 5 || stats.Failed != 0 || stats.Retrying != 0 {
+		t.Errorf("unexpected final stats: %+v (want Completed=5, Failed=0, Retrying=0)", stats)
+	}
+}
+
+func TestController_RetryBackoffAndPauseFreeze(t *testing.T) {
+	t.Run("TimeoutAndTransient503Recovery", func(t *testing.T) {
+		tempDir := t.TempDir()
+
+		var flakyHits atomic.Int64
+		var slowOnceHits atomic.Int64
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			switch r.URL.Path {
+			case "/":
+				_, _ = fmt.Fprint(w, `<html><body><a href="/flaky">Flaky</a><a href="/slow-once">Slow</a></body></html>`)
+			case "/flaky":
+				if flakyHits.Add(1) <= 2 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = fmt.Fprint(w, "unavailable")
+					return
+				}
+				_, _ = fmt.Fprint(w, `<html><body>Flaky recovered</body></html>`)
+			case "/slow-once":
+				if slowOnceHits.Add(1) == 1 {
+					select {
+					case <-time.After(150 * time.Millisecond):
+					case <-r.Context().Done():
+					}
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+				_, _ = fmt.Fprint(w, `<html><body>Slow recovered</body></html>`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := Config{
+			StartURL:       ts.URL + "/",
+			WorkerCount:    2,
+			MaxPages:       10,
+			MaxDepth:       2,
+			RequestTimeout: 60 * time.Millisecond,
+			StorageDir:     filepath.Join(tempDir, "pages"),
+			CheckpointDir:  filepath.Join(tempDir, "checkpoints"),
+			SameDomainOnly: true,
+			AllowLocal:     true,
+			RespectRobots:  boolPtr(false),
+			DomainDelay:    durationPtr(0),
+			MaxRetries:     intPtr(3),
+		}
+
+		mgr := urlmanager.NewManager()
+		ctrl, err := NewController(cfg, mgr)
+		if err != nil {
+			t.Fatalf("NewController failed: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+
+		if err := ctrl.Run(ctx); err != nil {
+			t.Fatalf("ctrl.Run failed: %v", err)
+		}
+
+		stats := mgr.GetStats()
+		if stats.Completed != 3 || stats.Retrying != 0 || stats.Failed != 0 {
+			t.Fatalf("unexpected stats: %+v (want Completed=3, Retrying=0, Failed=0)", stats)
+		}
+
+		flakyNorm, _ := urlmanager.NormalizeURL(ts.URL + "/flaky")
+		flakyItem, ok := mgr.GetStatus(flakyNorm)
+		if !ok || flakyItem.Status != urlmanager.StatusCompleted || flakyItem.ErrorMessage != "" || flakyItem.RetryCount != 2 {
+			t.Errorf("/flaky item = %+v, want StatusCompleted, empty ErrorMessage, RetryCount=2", flakyItem)
+		}
+
+		slowNorm, _ := urlmanager.NormalizeURL(ts.URL + "/slow-once")
+		slowItem, ok := mgr.GetStatus(slowNorm)
+		if !ok || slowItem.Status != urlmanager.StatusCompleted || slowItem.ErrorMessage != "" || slowItem.RetryCount != 1 {
+			t.Errorf("/slow-once item = %+v, want StatusCompleted, empty ErrorMessage, RetryCount=1", slowItem)
+		}
+	})
+
+	t.Run("RetryAfter60sThresholdAnd429HostCooldown", func(t *testing.T) {
+		t.Run("RetryAfter61FailsImmediately", func(t *testing.T) {
+			tempDir := t.TempDir()
+			var ra61Hits atomic.Int64
+
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/" {
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					_, _ = fmt.Fprint(w, `<html><body><a href="/ra61">RA61</a></body></html>`)
+					return
+				}
+				ra61Hits.Add(1)
+				w.Header().Set("Retry-After", "61")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = fmt.Fprint(w, "too long")
+			}))
+			defer ts.Close()
+
+			cfg := Config{
+				StartURL:       ts.URL + "/",
+				WorkerCount:    1,
+				MaxPages:       5,
+				MaxDepth:       2,
+				RequestTimeout: 2 * time.Second,
+				StorageDir:     filepath.Join(tempDir, "pages"),
+				CheckpointDir:  filepath.Join(tempDir, "checkpoints"),
+				SameDomainOnly: true,
+				AllowLocal:     true,
+				RespectRobots:  boolPtr(false),
+				DomainDelay:    durationPtr(0),
+				MaxRetries:     intPtr(3),
+			}
+
+			mgr := urlmanager.NewManager()
+			ctrl, err := NewController(cfg, mgr)
+			if err != nil {
+				t.Fatalf("NewController failed: %v", err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			if err := ctrl.Run(ctx); err != nil {
+				t.Fatalf("ctrl.Run failed: %v", err)
+			}
+
+			if got := ra61Hits.Load(); got != 1 {
+				t.Errorf("/ra61 hits = %d, want 1 (no retry)", got)
+			}
+			raNorm, _ := urlmanager.NormalizeURL(ts.URL + "/ra61")
+			item, ok := mgr.GetStatus(raNorm)
+			if !ok || item.Status != urlmanager.StatusFailed {
+				t.Fatalf("/ra61 status = %+v, want StatusFailed", item)
+			}
+			if !strings.Contains(item.ErrorMessage, "Retry-After exceeds max backoff") && !strings.Contains(item.ErrorMessage, "exceeds max backoff") {
+				t.Errorf("/ra61 ErrorMessage = %q, want max backoff explanation", item.ErrorMessage)
+			}
+		})
+
+		for _, maxRetries := range []int{1, 0} {
+			name := fmt.Sprintf("HostCooldown_MaxRetries_%d", maxRetries)
+			t.Run(name, func(t *testing.T) {
+				tempDir := t.TempDir()
+				var mu sync.Mutex
+				var first429Time time.Time
+				var siblingTime time.Time
+				var firstHits atomic.Int64
+
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					switch r.URL.Path {
+					case "/":
+						_, _ = fmt.Fprint(w, `<html><body><a href="/429-first">First</a><a href="/sibling">Sibling</a></body></html>`)
+					case "/429-first":
+						if firstHits.Add(1) == 1 {
+							mu.Lock()
+							first429Time = time.Now()
+							mu.Unlock()
+							w.Header().Set("Retry-After", "1")
+							w.WriteHeader(http.StatusTooManyRequests)
+							_, _ = fmt.Fprint(w, "rate limited")
+							return
+						}
+						_, _ = fmt.Fprint(w, `<html><body>Recovered</body></html>`)
+					case "/sibling":
+						mu.Lock()
+						siblingTime = time.Now()
+						mu.Unlock()
+						_, _ = fmt.Fprint(w, `<html><body>Sibling</body></html>`)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer ts.Close()
+
+				cfg := Config{
+					StartURL:       ts.URL + "/",
+					WorkerCount:    1,
+					MaxPages:       10,
+					MaxDepth:       2,
+					RequestTimeout: 2 * time.Second,
+					StorageDir:     filepath.Join(tempDir, "pages"),
+					CheckpointDir:  filepath.Join(tempDir, "checkpoints"),
+					SameDomainOnly: true,
+					AllowLocal:     true,
+					RespectRobots:  boolPtr(false),
+					DomainDelay:    durationPtr(0),
+					MaxRetries:     intPtr(maxRetries),
+				}
+
+				mgr := urlmanager.NewManager()
+				ctrl, err := NewController(cfg, mgr)
+				if err != nil {
+					t.Fatalf("NewController failed: %v", err)
+				}
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+
+				if err := ctrl.Run(ctx); err != nil {
+					t.Fatalf("ctrl.Run failed: %v", err)
+				}
+
+				mu.Lock()
+				gap := siblingTime.Sub(first429Time)
+				mu.Unlock()
+
+				if gap < 850*time.Millisecond {
+					t.Errorf("sibling fired %v after 429 Retry-After:1 (want >= 850ms host-wide cooldown)", gap)
+				}
+
+				stats := mgr.GetStats()
+				if maxRetries == 0 {
+					if stats.Completed != 2 || stats.Failed != 1 {
+						t.Errorf("maxRetries=0 stats = %+v, want Completed=2, Failed=1", stats)
+					}
+				} else {
+					if stats.Completed != 3 || stats.Failed != 0 {
+						t.Errorf("maxRetries=1 stats = %+v, want Completed=3, Failed=0", stats)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("PauseFreezesRemainingBackoff", func(t *testing.T) {
+		tempDir := t.TempDir()
+
+		var mu sync.Mutex
+		var attemptTimes []time.Time
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			attempt := len(attemptTimes) + 1
+			attemptTimes = append(attemptTimes, time.Now())
+			mu.Unlock()
+
+			if attempt == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = fmt.Fprint(w, "slow down")
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprint(w, `<html><body>Recovered after pause</body></html>`)
+		}))
+		defer ts.Close()
+
+		cfg := Config{
+			StartURL:       ts.URL + "/",
+			WorkerCount:    1,
+			MaxPages:       5,
+			MaxDepth:       1,
+			RequestTimeout: 2 * time.Second,
+			StorageDir:     filepath.Join(tempDir, "pages"),
+			CheckpointDir:  filepath.Join(tempDir, "checkpoints"),
+			SameDomainOnly: true,
+			AllowLocal:     true,
+			RespectRobots:  boolPtr(false),
+			DomainDelay:    durationPtr(0),
+			MaxRetries:     intPtr(2),
+		}
+
+		mgr := urlmanager.NewManager()
+		ctrl, err := NewController(cfg, mgr)
+		if err != nil {
+			t.Fatalf("NewController failed: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+
+		runDone := make(chan error, 1)
+		go func() {
+			runDone <- ctrl.Run(ctx)
+		}()
+
+		// Wait until attempt 1 enters StatusRetrying
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if ctrl.GetStats().Retrying == 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if ctrl.GetStats().Retrying != 1 {
+			t.Fatalf("expected Retrying == 1 after initial 429, got %+v", ctrl.GetStats())
+		}
+
+		if err := ctrl.Pause(); err != nil {
+			t.Fatalf("Pause failed: %v", err)
+		}
+
+		// Sleep longer than Retry-After: 1 while paused
+		time.Sleep(1100 * time.Millisecond)
+
+		mu.Lock()
+		hitsDuringPause := len(attemptTimes)
+		mu.Unlock()
+		if hitsDuringPause != 1 {
+			t.Fatalf("expected no retry during pause (hits=%d, want 1)", hitsDuringPause)
+		}
+
+		cp, err := ctrl.CreateCheckpoint()
+		if err != nil {
+			t.Fatalf("CreateCheckpoint while paused failed: %v", err)
+		}
+		if cp.Stats.Retrying != 1 {
+			t.Errorf("paused checkpoint Stats.Retrying = %d, want 1", cp.Stats.Retrying)
+		}
+		if len(cp.URLs) != 1 || cp.URLs[0].NextRetryAt == nil {
+			t.Fatalf("expected NextRetryAt in paused checkpoint, got %+v", cp.URLs)
+		}
+		if !cp.URLs[0].NextRetryAt.After(time.Now().Add(500 * time.Millisecond)) {
+			t.Errorf("expected paused checkpoint NextRetryAt to be shifted forward, got %v (now=%v)", cp.URLs[0].NextRetryAt, time.Now())
+		}
+
+		resumeAt := time.Now()
+		if err := ctrl.Resume(); err != nil {
+			t.Fatalf("Resume failed: %v", err)
+		}
+
+		select {
+		case err := <-runDone:
+			if err != nil {
+				t.Fatalf("ctrl.Run failed after resume: %v", err)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for retry completion after resume")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(attemptTimes) != 2 {
+			t.Fatalf("expected 2 total attempts, got %d", len(attemptTimes))
+		}
+		postResumeWait := attemptTimes[1].Sub(resumeAt)
+		totalWall := attemptTimes[1].Sub(attemptTimes[0])
+		if postResumeWait < 750*time.Millisecond {
+			t.Errorf("post-resume wait = %v, expected remaining ~900ms+ (>= 750ms) frozen across pause", postResumeWait)
+		}
+		if totalWall < 1800*time.Millisecond {
+			t.Errorf("total wall time between attempt 1 and 2 = %v, expected >= 1.8s", totalWall)
+		}
+
+		stats := mgr.GetStats()
+		if stats.Completed != 1 || stats.Retrying != 0 || stats.Failed != 0 {
+			t.Errorf("final stats = %+v, want Completed=1, Retrying=0, Failed=0", stats)
+		}
+	})
 }

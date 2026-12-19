@@ -427,3 +427,242 @@ func TestURLManager_RobotsBlockedStatsAndRestore(t *testing.T) {
 		}
 	}
 }
+
+func TestURLManager_RetryingLifecycleAndIsolation(t *testing.T) {
+	mgr := NewManager()
+
+	_, retryURL, err := mgr.TrySchedule("https://example.com/retry", 1)
+	if err != nil {
+		t.Fatalf("TrySchedule retry failed: %v", err)
+	}
+	_, pendingURL, err := mgr.TrySchedule("https://example.com/pending", 1)
+	if err != nil {
+		t.Fatalf("TrySchedule pending failed: %v", err)
+	}
+	_, failedURL, err := mgr.TrySchedule("https://example.com/failed", 1)
+	if err != nil {
+		t.Fatalf("TrySchedule failed failed: %v", err)
+	}
+	_ = pendingURL
+
+	// Non-existent URL check
+	if err := mgr.MarkRetrying("https://example.com/missing", 503, errors.New("503"), 1, time.Now().Add(2*time.Second)); err == nil {
+		t.Fatal("expected MarkRetrying on unknown URL to return error")
+	}
+
+	// Mark retrying with non-UTC timestamp to verify UTC normalization and cloning
+	loc := time.FixedZone("UTC+5", 5*3600)
+	baseRetryAt := time.Date(2026, 12, 17, 15, 0, 0, 0, loc)
+	if err := mgr.MarkRetrying(retryURL, 503, errors.New("retryable HTTP status 503"), 2, baseRetryAt); err != nil {
+		t.Fatalf("MarkRetrying failed: %v", err)
+	}
+
+	stats := mgr.GetStats()
+	snap := mgr.Snapshot()
+	if stats != snap.Stats {
+		t.Fatalf("GetStats() = %+v, Snapshot().Stats = %+v; want equal", stats, snap.Stats)
+	}
+	if stats.Retrying != 1 {
+		t.Fatalf("Stats.Retrying = %d, want 1", stats.Retrying)
+	}
+	sum := stats.Pending + stats.InProgress + stats.Retrying + stats.Completed + stats.Failed
+	if stats.TotalDiscovered != 3 || stats.TotalDiscovered != sum {
+		t.Fatalf("TotalDiscovered = %d (sum=%d), stats=%+v", stats.TotalDiscovered, sum, stats)
+	}
+
+	// Verify MarkRetrying fields
+	got, ok := mgr.GetStatus(retryURL)
+	if !ok {
+		t.Fatal("expected retryURL to exist")
+	}
+	if got.Status != StatusRetrying || got.StatusCode != 503 || got.RetryCount != 2 || got.ErrorMessage != "retryable HTTP status 503" {
+		t.Fatalf("unexpected retrying item: %+v", got)
+	}
+	if got.NextRetryAt == nil || !got.NextRetryAt.Equal(baseRetryAt.UTC()) || got.NextRetryAt.Location() != time.UTC {
+		t.Fatalf("NextRetryAt = %v, want UTC %v", got.NextRetryAt, baseRetryAt.UTC())
+	}
+
+	// Verify deep-copy isolation across every getter
+	mutatedTime := baseRetryAt.UTC().Add(99 * time.Hour)
+
+	fromStatus, _ := mgr.GetStatus(retryURL)
+	*fromStatus.NextRetryAt = mutatedTime
+
+	fromSnap := mgr.Snapshot()
+	for i := range fromSnap.URLs {
+		if fromSnap.URLs[i].Normalized == retryURL {
+			*fromSnap.URLs[i].NextRetryAt = mutatedTime
+		}
+	}
+
+	fromAll := mgr.GetAllItems()
+	for i := range fromAll {
+		if fromAll[i].Normalized == retryURL {
+			*fromAll[i].NextRetryAt = mutatedTime
+		}
+	}
+
+	fromRetrying := mgr.GetRetryingItems()
+	if len(fromRetrying) != 1 || fromRetrying[0].Normalized != retryURL {
+		t.Fatalf("GetRetryingItems() = %+v, want 1 retrying item", fromRetrying)
+	}
+	*fromRetrying[0].NextRetryAt = mutatedTime
+
+	fromSeq, ok := mgr.GetBySequence(got.Sequence)
+	if !ok || fromSeq.NextRetryAt == nil {
+		t.Fatal("GetBySequence missing retrying item")
+	}
+	*fromSeq.NextRetryAt = mutatedTime
+
+	retryingStatus := StatusRetrying
+	fromFiltered, _, filteredCount := mgr.GetFilteredURLs(URLFilterOptions{Status: &retryingStatus})
+	if filteredCount != 1 || len(fromFiltered) != 1 || fromFiltered[0].NextRetryAt == nil {
+		t.Fatalf("GetFilteredURLs(StatusRetrying) = %+v (filtered=%d), want 1 item", fromFiltered, filteredCount)
+	}
+	*fromFiltered[0].NextRetryAt = mutatedTime
+
+	// Confirm internal NextRetryAt remained completely untouched
+	checkItem, _ := mgr.GetStatus(retryURL)
+	if checkItem.NextRetryAt == nil || !checkItem.NextRetryAt.Equal(baseRetryAt.UTC()) {
+		t.Fatalf("NextRetryAt mutated via returned copy! got=%v want=%v", checkItem.NextRetryAt, baseRetryAt.UTC())
+	}
+
+	// ShiftRetryingNextRetryAt: <= 0 is a no-op; > 0 shifts only StatusRetrying items
+	mgr.ShiftRetryingNextRetryAt(0)
+	mgr.ShiftRetryingNextRetryAt(-3 * time.Second)
+	checkItem, _ = mgr.GetStatus(retryURL)
+	if !checkItem.NextRetryAt.Equal(baseRetryAt.UTC()) {
+		t.Fatalf("ShiftRetryingNextRetryAt(<=0) altered NextRetryAt: %v", checkItem.NextRetryAt)
+	}
+
+	mgr.ShiftRetryingNextRetryAt(5 * time.Second)
+	checkItem, _ = mgr.GetStatus(retryURL)
+	wantShifted := baseRetryAt.UTC().Add(5 * time.Second)
+	if !checkItem.NextRetryAt.Equal(wantShifted) {
+		t.Fatalf("ShiftRetryingNextRetryAt(+5s) = %v, want %v", checkItem.NextRetryAt, wantShifted)
+	}
+
+	// Concurrent readers + shifters under -race
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				if id%2 == 0 {
+					mgr.ShiftRetryingNextRetryAt(time.Millisecond)
+				}
+				if it, exists := mgr.GetStatus(retryURL); exists && it.NextRetryAt != nil {
+					t2 := it.NextRetryAt.Add(time.Hour)
+					*it.NextRetryAt = t2
+				}
+				for _, it := range mgr.GetRetryingItems() {
+					if it.NextRetryAt != nil {
+						*it.NextRetryAt = time.Unix(0, 0)
+					}
+				}
+				_ = mgr.Snapshot()
+				_ = mgr.GetAllItems()
+				_, _ = mgr.GetBySequence(1)
+				_, _, _ = mgr.GetFilteredURLs(URLFilterOptions{Status: &retryingStatus})
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// MarkInProgress clears NextRetryAt
+	if err := mgr.MarkInProgress(retryURL); err != nil {
+		t.Fatalf("MarkInProgress failed: %v", err)
+	}
+	checkItem, _ = mgr.GetStatus(retryURL)
+	if checkItem.Status != StatusInProgress || checkItem.NextRetryAt != nil {
+		t.Fatalf("expected MarkInProgress to clear NextRetryAt, got %+v", checkItem)
+	}
+
+	// Re-mark retrying then complete -> MarkCompletedWithMetadata clears ErrorMessage and NextRetryAt
+	if err := mgr.MarkRetrying(retryURL, 429, errors.New("retryable HTTP status 429"), 3, baseRetryAt); err != nil {
+		t.Fatalf("MarkRetrying failed: %v", err)
+	}
+	if err := mgr.MarkCompletedWithMetadata(retryURL, 200, 512, 20*time.Millisecond, "retry.html"); err != nil {
+		t.Fatalf("MarkCompletedWithMetadata failed: %v", err)
+	}
+	checkItem, _ = mgr.GetStatus(retryURL)
+	if checkItem.Status != StatusCompleted || checkItem.StatusCode != 200 || checkItem.ErrorMessage != "" || checkItem.NextRetryAt != nil {
+		t.Fatalf("expected MarkCompletedWithMetadata to clear ErrorMessage and NextRetryAt, got %+v", checkItem)
+	}
+
+	// MarkFailed clears NextRetryAt
+	if err := mgr.MarkRetrying(failedURL, 502, errors.New("retryable HTTP status 502"), 3, baseRetryAt); err != nil {
+		t.Fatalf("MarkRetrying failedURL failed: %v", err)
+	}
+	if err := mgr.MarkFailed(failedURL, 502, errors.New("max retries exceeded")); err != nil {
+		t.Fatalf("MarkFailed failed: %v", err)
+	}
+	failedItem, _ := mgr.GetStatus(failedURL)
+	if failedItem.Status != StatusFailed || failedItem.NextRetryAt != nil || failedItem.RetryCount != 3 {
+		t.Fatalf("expected MarkFailed to clear NextRetryAt while keeping RetryCount=3, got %+v", failedItem)
+	}
+
+	// Restore preserves StatusRetrying (with RetryCount & cloned NextRetryAt) and resets RetryCount on RetryFailed
+	retryAtCopy := baseRetryAt.UTC()
+	failedAtCopy := baseRetryAt.UTC().Add(10 * time.Second)
+	records := []URLItem{
+		{
+			Sequence:     1,
+			URL:          "https://example.com/r",
+			Normalized:   "https://example.com/r",
+			Status:       StatusRetrying,
+			Depth:        1,
+			StatusCode:   503,
+			ErrorMessage: "retryable HTTP status 503",
+			RetryCount:   2,
+			NextRetryAt:  &retryAtCopy,
+		},
+		{
+			Sequence:     2,
+			URL:          "https://example.com/f",
+			Normalized:   "https://example.com/f",
+			Status:       StatusFailed,
+			Depth:        1,
+			StatusCode:   500,
+			ErrorMessage: "retryable HTTP status 500",
+			RetryCount:   3,
+			NextRetryAt:  &failedAtCopy,
+		},
+	}
+
+	// 1) RetryFailed: false preserves both StatusRetrying and StatusFailed RetryCount
+	restoredNoRetry := NewManager()
+	if err := restoredNoRetry.Restore(records, RestoreOptions{RetryFailed: false}); err != nil {
+		t.Fatalf("Restore(RetryFailed=false) failed: %v", err)
+	}
+	// Mutate caller's pointer after Restore to confirm Restore cloned it
+	retryAtCopy = retryAtCopy.Add(24 * time.Hour)
+	rItem, _ := restoredNoRetry.GetStatus("https://example.com/r")
+	if rItem.Status != StatusRetrying || rItem.RetryCount != 2 || rItem.NextRetryAt == nil || !rItem.NextRetryAt.Equal(baseRetryAt.UTC()) {
+		t.Fatalf("Restore(RetryFailed=false) retrying mismatch: %+v", rItem)
+	}
+	fItem, _ := restoredNoRetry.GetStatus("https://example.com/f")
+	if fItem.Status != StatusFailed || fItem.RetryCount != 3 {
+		t.Fatalf("Restore(RetryFailed=false) failed mismatch: %+v", fItem)
+	}
+
+	// 2) RetryFailed: true preserves StatusRetrying AND resets demoted StatusFailed RetryCount=0 & NextRetryAt=nil
+	retryAtCopy = baseRetryAt.UTC()
+	restoredWithRetry := NewManager()
+	if err := restoredWithRetry.Restore(records, RestoreOptions{RetryFailed: true}); err != nil {
+		t.Fatalf("Restore(RetryFailed=true) failed: %v", err)
+	}
+	// Idempotent second call
+	if err := restoredWithRetry.Restore(records, RestoreOptions{RetryFailed: true}); err != nil {
+		t.Fatalf("second Restore(RetryFailed=true) failed: %v", err)
+	}
+	rItem2, _ := restoredWithRetry.GetStatus("https://example.com/r")
+	if rItem2.Status != StatusRetrying || rItem2.RetryCount != 2 || rItem2.NextRetryAt == nil || !rItem2.NextRetryAt.Equal(baseRetryAt.UTC()) {
+		t.Fatalf("Restore(RetryFailed=true) retrying mismatch: %+v", rItem2)
+	}
+	fItem2, _ := restoredWithRetry.GetStatus("https://example.com/f")
+	if fItem2.Status != StatusPending || fItem2.RetryCount != 0 || fItem2.NextRetryAt != nil || fItem2.ErrorMessage != "" || fItem2.StatusCode != 0 {
+		t.Fatalf("Restore(RetryFailed=true) demoted failed item mismatch: %+v", fItem2)
+	}
+}

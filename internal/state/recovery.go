@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -106,6 +107,13 @@ func ValidateForRecovery(cp *Checkpoint, opts RecoveryValidationOptions) error {
 	if cp.Config.MaxDepth < -1 {
 		return fmt.Errorf("invalid maxDepth %d in checkpoint (must be >= -1)", cp.Config.MaxDepth)
 	}
+	const maxDomainDelayMs = math.MaxInt64 / int64(time.Millisecond)
+	if cp.Config.DomainDelayMs != nil && (*cp.Config.DomainDelayMs < 0 || *cp.Config.DomainDelayMs > maxDomainDelayMs) {
+		return fmt.Errorf("invalid domainDelayMs %d in checkpoint (must be between 0 and %d)", *cp.Config.DomainDelayMs, maxDomainDelayMs)
+	}
+	if cp.Config.MaxRetries != nil && *cp.Config.MaxRetries < 0 {
+		return fmt.Errorf("invalid maxRetries %d in checkpoint (must be >= 0)", *cp.Config.MaxRetries)
+	}
 	if cp.CumulativeElapsed < 0 {
 		return fmt.Errorf("invalid cumulativeElapsed %v in checkpoint", cp.CumulativeElapsed)
 	}
@@ -139,10 +147,15 @@ func ValidateForRecovery(cp *Checkpoint, opts RecoveryValidationOptions) error {
 
 		// Status validation
 		switch item.Status {
-		case urlmanager.StatusPending, urlmanager.StatusInProgress, urlmanager.StatusCompleted, urlmanager.StatusFailed:
+		case urlmanager.StatusPending, urlmanager.StatusInProgress, urlmanager.StatusRetrying, urlmanager.StatusCompleted, urlmanager.StatusFailed:
 			// Valid
 		default:
 			return fmt.Errorf("URL %s has unknown status %q", item.URL, item.Status)
+		}
+
+		// Retry count validation
+		if item.RetryCount < 0 {
+			return fmt.Errorf("URL %s has negative retryCount %d", item.URL, item.RetryCount)
 		}
 
 		// Depth validation

@@ -96,6 +96,7 @@ func TestController_RuntimePause_DeterministicMultiWorker(t *testing.T) {
 		CheckpointInterval: 0,
 		SameDomainOnly:     true,
 		AllowLocal:         true,
+		DomainDelay:        durationPtr(0),
 	}
 
 	mgr := urlmanager.NewManager()

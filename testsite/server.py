@@ -176,11 +176,21 @@ class DelayedCrawlTestHandler(BaseHTTPRequestHandler):
 
         return None, None
 
-    def _send_bytes(self, status: HTTPStatus, content_type: str, body: bytes, is_head: bool) -> None:
+    def _send_bytes(
+        self,
+        status: HTTPStatus,
+        content_type: str,
+        body: bytes,
+        is_head: bool,
+        extra_headers: dict | None = None,
+    ) -> None:
         """Send an HTTP response with Content-Length, Connection: close, and optional body."""
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for name, value in extra_headers.items():
+                self.send_header(name, value)
         self.send_header("Connection", "close")
         self.end_headers()
         if not is_head:
@@ -236,6 +246,71 @@ class DelayedCrawlTestHandler(BaseHTTPRequestHandler):
             print(f"[{ts_finished}] [{thread_name}] RESPONSE: 200 OK for {requested_path} [robots-blocked.html, {len(blocked_body)} bytes] (elapsed: {elapsed:.3f}s)", flush=True)
             return
 
+        if clean_req_path == "/flaky-503":
+            hit = self.server.next_hit(clean_req_path)
+            if hit <= 2:
+                err_body = (
+                    "<!DOCTYPE html><html><head><title>503 Service Unavailable</title></head>"
+                    f"<body><h1>503 Service Unavailable</h1><p>Transient failure on attempt {hit}.</p></body></html>\n"
+                ).encode("utf-8")
+                self._send_bytes(HTTPStatus.SERVICE_UNAVAILABLE, "text/html; charset=utf-8", err_body, is_head)
+                print(f"[{ts_finished}] [{thread_name}] RESPONSE: 503 SERVICE UNAVAILABLE for {requested_path} [hit={hit}] (elapsed: {elapsed:.3f}s)", flush=True)
+            else:
+                ok_body = (
+                    "<!DOCTYPE html><html><head><title>Flaky 503 Recovered</title></head>"
+                    f"<body><h1>Flaky 503 Recovered</h1><p>Succeeded on attempt {hit}.</p></body></html>\n"
+                ).encode("utf-8")
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", ok_body, is_head)
+                print(f"[{ts_finished}] [{thread_name}] RESPONSE: 200 OK for {requested_path} [flaky-503 hit={hit}, {len(ok_body)} bytes] (elapsed: {elapsed:.3f}s)", flush=True)
+            return
+
+        if clean_req_path == "/rate-limited-429":
+            hit = self.server.next_hit(clean_req_path)
+            if hit == 1:
+                rl_body = (
+                    "<!DOCTYPE html><html><head><title>429 Too Many Requests</title></head>"
+                    "<body><h1>429 Too Many Requests</h1><p>Slow down and retry after 1 second.</p></body></html>\n"
+                ).encode("utf-8")
+                self._send_bytes(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    "text/html; charset=utf-8",
+                    rl_body,
+                    is_head,
+                    extra_headers={"Retry-After": "1"},
+                )
+                print(f"[{ts_finished}] [{thread_name}] RESPONSE: 429 TOO MANY REQUESTS (Retry-After: 1) for {requested_path} [hit={hit}] (elapsed: {elapsed:.3f}s)", flush=True)
+            else:
+                ok_body = (
+                    "<!DOCTYPE html><html><head><title>Rate Limited 429 Recovered</title></head>"
+                    f"<body><h1>429 Recovered</h1><p>Succeeded after Retry-After on attempt {hit}.</p></body></html>\n"
+                ).encode("utf-8")
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", ok_body, is_head)
+                print(f"[{ts_finished}] [{thread_name}] RESPONSE: 200 OK for {requested_path} [rate-limited-429 hit={hit}, {len(ok_body)} bytes] (elapsed: {elapsed:.3f}s)", flush=True)
+            return
+
+        if clean_req_path == "/paced-index.html":
+            paced_index_body = (
+                "<!DOCTYPE html><html><head><title>Paced Index</title></head>"
+                "<body><h1>Paced Index</h1>"
+                '<a href="/paced-1.html">1</a>'
+                '<a href="/paced-2.html">2</a>'
+                '<a href="/paced-3.html">3</a>'
+                '<a href="/paced-4.html">4</a>'
+                "</body></html>\n"
+            ).encode("utf-8")
+            self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", paced_index_body, is_head)
+            print(f"[{ts_finished}] [{thread_name}] RESPONSE: 200 OK for {requested_path} [paced-index.html, {len(paced_index_body)} bytes] (elapsed: {elapsed:.3f}s)", flush=True)
+            return
+
+        if clean_req_path in ("/paced-1.html", "/paced-2.html", "/paced-3.html", "/paced-4.html"):
+            leaf_body = (
+                "<!DOCTYPE html><html><head><title>Paced Leaf</title></head>"
+                "<body><h1>Paced Leaf</h1></body></html>\n"
+            ).encode("utf-8")
+            self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", leaf_body, is_head)
+            print(f"[{ts_finished}] [{thread_name}] RESPONSE: 200 OK for {requested_path} [{clean_req_path.lstrip('/')}, {len(leaf_body)} bytes] (elapsed: {elapsed:.3f}s)", flush=True)
+            return
+
         filename, body = self._resolve_page(requested_path)
 
         if body is None:
@@ -265,6 +340,15 @@ class CrawlTestServer(ThreadingHTTPServer):
         super().__init__(server_address, RequestHandlerClass)
         self.delay = delay
         self.site_dir = site_dir
+        self._route_lock = threading.Lock()
+        self._route_hits: dict[str, int] = {}
+
+    def next_hit(self, key: str) -> int:
+        """Atomically increment and return the 1-based hit count for a dynamic route."""
+        with self._route_lock:
+            hit = self._route_hits.get(key, 0) + 1
+            self._route_hits[key] = hit
+            return hit
 
 
 def main():

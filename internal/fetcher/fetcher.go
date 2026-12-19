@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,19 +29,28 @@ const (
 
 // FetchResult holds the outcome of an HTTP fetch operation.
 type FetchResult struct {
-	URL        string
-	StatusCode int
-	Body       []byte
-	Size       int64
-	Duration   time.Duration
-	Error      error
-	Retryable  bool
-	RetryAfter time.Duration
-	CrawlDelay time.Duration
+	URL           string
+	StatusCode    int
+	Body          []byte
+	Size          int64
+	Duration      time.Duration
+	Error         error
+	Retryable     bool
+	RetryAfter    time.Duration
+	HasRetryAfter bool
+	CrawlDelay    time.Duration
 }
 
-// errSSRFBlocked marks errors triggered by SSRF dial or redirect security checks.
-var errSSRFBlocked = errors.New("SSRF policy blocked")
+var (
+	// errSSRFBlocked marks errors triggered by SSRF dial or redirect security checks.
+	errSSRFBlocked = errors.New("SSRF policy blocked")
+
+	// errCrossDomainRedirect marks redirects rejected by SameDomainOnly policy.
+	errCrossDomainRedirect = errors.New("cross-domain redirect blocked")
+
+	// errTooManyRedirects marks redirect chains exceeding the maximum hop limit.
+	errTooManyRedirects = errors.New("stopped after 10 redirects")
+)
 
 // Config specifies options for HTTP Fetcher.
 type Config struct {
@@ -78,7 +89,7 @@ func New(cfg Config) *Fetcher {
 	f.client = &http.Client{
 		Transport:     transport,
 		Timeout:       cfg.Timeout,
-		CheckRedirect: newCheckRedirect(cfg.AllowLocal, cfg.SameDomainOnly, cfg.SeedHost, 10, errors.New("stopped after 10 redirects")),
+		CheckRedirect: newCheckRedirect(cfg.AllowLocal, cfg.SameDomainOnly, cfg.SeedHost, 10, errTooManyRedirects),
 	}
 
 	return f
@@ -173,7 +184,7 @@ func newCheckRedirect(allowLocal, sameDomainOnly bool, seedHost string, rejectAt
 				baseHost = via[0].URL.Hostname()
 			}
 			if baseHost != "" && !parser.IsSameDomain(baseHost, req.URL.Hostname()) {
-				return fmt.Errorf("cross-domain redirect blocked: %s -> %s", baseHost, req.URL.Hostname())
+				return fmt.Errorf("%w: %s -> %s", errCrossDomainRedirect, baseHost, req.URL.Hostname())
 			}
 		}
 
@@ -230,6 +241,12 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) FetchResult {
 		return res
 	}
 
+	if parsedURL.Hostname() == "" {
+		res.Duration = time.Since(start)
+		res.Error = fmt.Errorf("invalid URL: missing host")
+		return res
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		res.Duration = time.Since(start)
@@ -244,7 +261,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) FetchResult {
 	resp, err := f.client.Do(req)
 	if err != nil {
 		res.Duration = time.Since(start)
-		res.Error = err
+		res.Error, res.Retryable = classifyTransportError(ctx, err, "")
 		return res
 	}
 	defer resp.Body.Close()
@@ -258,6 +275,9 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) FetchResult {
 		if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599) {
 			res.Retryable = true
 			res.Error = fmt.Errorf("retryable HTTP status %d", resp.StatusCode)
+			ra, hasRA := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			res.RetryAfter = ra
+			res.HasRetryAfter = hasRA
 		} else {
 			res.Retryable = false
 			res.Error = fmt.Errorf("HTTP status %d", resp.StatusCode)
@@ -279,7 +299,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) FetchResult {
 	body, err := io.ReadAll(limitReader)
 	if err != nil {
 		res.Duration = time.Since(start)
-		res.Error = fmt.Errorf("failed reading response body: %w", err)
+		res.Error, res.Retryable = classifyTransportError(ctx, err, "failed reading response body")
 		return res
 	}
 
@@ -299,5 +319,56 @@ func isHTMLContentType(ct string) bool {
 	ct = strings.ToLower(strings.TrimSpace(ct))
 	// Often Content-Type is "text/html; charset=utf-8"
 	return strings.HasPrefix(ct, "text/html") || strings.HasPrefix(ct, "application/xhtml+xml")
+}
+
+// parseRetryAfter parses an HTTP Retry-After header (delta-seconds or RFC 9110 HTTP-date)
+// relative to now. Empty, negative, or malformed headers return (0, false), and large
+// delta-seconds clamp to math.MaxInt64 without overflowing.
+func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
+	val := strings.TrimSpace(header)
+	if val == "" {
+		return 0, false
+	}
+	if secs, err := strconv.ParseInt(val, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		if secs < 0 {
+			return 0, false
+		}
+		const maxSecs = math.MaxInt64 / int64(time.Second)
+		if errors.Is(err, strconv.ErrRange) || secs > maxSecs {
+			return time.Duration(math.MaxInt64), true
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+// classifyTransportError classifies f.client.Do and io.ReadAll failures into an error
+// and Retryable flag. Parent context cancellation/deadline returns ctx.Err() verbatim with
+// Retryable=false; SSRF and redirect policy errors return Retryable=false; per-request
+// http.Client.Timeout returns Retryable=true formatted with %v (not %w) so
+// WorkerPool.IsInterruptedError does not mistake it for controller shutdown.
+func classifyTransportError(ctx context.Context, err error, prefix string) (error, bool) {
+	if ctx != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr, false
+		}
+	}
+	if errors.Is(err, errSSRFBlocked) || errors.Is(err, errCrossDomainRedirect) || errors.Is(err, errTooManyRedirects) {
+		return err, false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("request timeout: %v", err), true
+	}
+	if prefix != "" {
+		return fmt.Errorf("%s: %w", prefix, err), true
+	}
+	return err, true
 }
 

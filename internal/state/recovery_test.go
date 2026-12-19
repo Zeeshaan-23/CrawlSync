@@ -2,6 +2,7 @@ package state
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,14 @@ import (
 )
 
 func boolPtr(v bool) *bool {
+	return &v
+}
+
+func intPtr(v int) *int {
+	return &v
+}
+
+func int64Ptr(v int64) *int64 {
 	return &v
 }
 
@@ -773,6 +782,316 @@ func TestRecovery_RespectRobotsCheckpointCompat(t *testing.T) {
 		}
 		if err := ValidateForRecovery(loaded, opts); err != nil {
 			t.Fatalf("ValidateForRecovery failed on loaded checkpoint: %v", err)
+		}
+	})
+}
+
+func TestRecovery_RateLimitAndRetryCheckpointCompat(t *testing.T) {
+	opts := RecoveryValidationOptions{
+		AllowLocal: false,
+		StorageDir: filepath.Join("data", "pages"),
+	}
+
+	t.Run("LegacyV1WithoutDomainDelayOrMaxRetries", func(t *testing.T) {
+		legacyJSON := `{
+  "version": 1,
+  "sessionId": "session_legacy_v1_sched",
+  "createdAt": "2026-12-10T10:00:00Z",
+  "sequence": 1,
+  "config": {
+    "startURL": "https://example.com/",
+    "workerCount": 4,
+    "maxPages": 10,
+    "maxDepth": 2,
+    "requestTimeout": "10s",
+    "sameDomainOnly": true
+  },
+  "stats": {
+    "total_discovered": 1,
+    "pending": 0,
+    "in_progress": 0,
+    "completed": 1,
+    "failed": 0
+  },
+  "urls": [
+    {
+      "sequence": 1,
+      "url": "https://example.com/",
+      "normalized": "https://example.com/",
+      "status": "completed",
+      "depth": 0,
+      "discovered_at": "2026-12-10T10:00:00Z",
+      "updated_at": "2026-12-10T10:00:01Z",
+      "status_code": 200,
+      "saved_path": "data/pages/page_1.html"
+    }
+  ]
+}`
+		var cp Checkpoint
+		if err := json.Unmarshal([]byte(legacyJSON), &cp); err != nil {
+			t.Fatalf("json.Unmarshal legacy v1 checkpoint failed: %v", err)
+		}
+		if cp.Version != 1 {
+			t.Fatalf("Version = %d, want 1", cp.Version)
+		}
+		if cp.Config.DomainDelayMs != nil {
+			t.Fatalf("expected legacy v1 DomainDelayMs == nil, got %v", *cp.Config.DomainDelayMs)
+		}
+		if cp.Config.MaxRetries != nil {
+			t.Fatalf("expected legacy v1 MaxRetries == nil, got %v", *cp.Config.MaxRetries)
+		}
+		if err := ValidateForRecovery(&cp, opts); err != nil {
+			t.Fatalf("ValidateForRecovery failed for legacy v1 checkpoint: %v", err)
+		}
+
+		tempDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tempDir, CheckpointFileName), []byte(legacyJSON), 0644); err != nil {
+			t.Fatalf("WriteFile legacy checkpoint failed: %v", err)
+		}
+		loaded, err := LoadWithFallback(tempDir, opts)
+		if err != nil {
+			t.Fatalf("LoadWithFallback failed for legacy v1 checkpoint: %v", err)
+		}
+		if loaded.Config.DomainDelayMs != nil || loaded.Config.MaxRetries != nil {
+			t.Fatalf("expected LoadWithFallback legacy DomainDelayMs/MaxRetries == nil, got %v / %v", loaded.Config.DomainDelayMs, loaded.Config.MaxRetries)
+		}
+	})
+
+	t.Run("ExplicitZeroRoundTripsDespiteOmitempty", func(t *testing.T) {
+		tempDir := t.TempDir()
+		cm := NewCheckpointManager(tempDir)
+		cp := validTestCheckpoint()
+		cp.Config.DomainDelayMs = int64Ptr(0)
+		cp.Config.MaxRetries = intPtr(0)
+
+		snap := urlmanager.Snapshot{
+			Stats:        cp.Stats,
+			URLs:         cp.URLs,
+			LastSequence: 3,
+			CapturedAt:   time.Now().UTC(),
+		}
+		if _, err := cm.Save(cp.SessionID, cp.Config, snap, cp.CumulativeElapsed); err != nil {
+			t.Fatalf("cm.Save failed: %v", err)
+		}
+
+		raw, err := os.ReadFile(filepath.Join(tempDir, CheckpointFileName))
+		if err != nil {
+			t.Fatalf("ReadFile checkpoint failed: %v", err)
+		}
+		if !strings.Contains(string(raw), `"domainDelayMs": 0`) {
+			t.Errorf("serialized checkpoint JSON missing explicit \"domainDelayMs\": 0:\n%s", string(raw))
+		}
+		if !strings.Contains(string(raw), `"maxRetries": 0`) {
+			t.Errorf("serialized checkpoint JSON missing explicit \"maxRetries\": 0:\n%s", string(raw))
+		}
+
+		loaded, err := LoadWithFallback(tempDir, opts)
+		if err != nil {
+			t.Fatalf("LoadWithFallback failed: %v", err)
+		}
+		if loaded.Config.DomainDelayMs == nil || *loaded.Config.DomainDelayMs != 0 {
+			t.Fatalf("expected DomainDelayMs == 0 after reload, got %v", loaded.Config.DomainDelayMs)
+		}
+		if loaded.Config.MaxRetries == nil || *loaded.Config.MaxRetries != 0 {
+			t.Fatalf("expected MaxRetries == 0 after reload, got %v", loaded.Config.MaxRetries)
+		}
+	})
+
+	t.Run("StatusRetryingCheckpointPersistsAndValidates", func(t *testing.T) {
+		tempDir := t.TempDir()
+		cm := NewCheckpointManager(tempDir)
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		nextRetry := now.Add(15 * time.Second)
+
+		cp := validTestCheckpoint()
+		cp.Config.DomainDelayMs = int64Ptr(500)
+		cp.Config.MaxRetries = intPtr(3)
+		cp.Stats = urlmanager.Stats{
+			TotalDiscovered: 2,
+			Pending:         1,
+			Retrying:        1,
+		}
+		cp.URLs = []urlmanager.URLItem{
+			{
+				Sequence:     1,
+				URL:          "https://example.com/flaky",
+				Normalized:   "https://example.com/flaky",
+				Status:       urlmanager.StatusRetrying,
+				Depth:        1,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+				StatusCode:   503,
+				ErrorMessage: "retryable HTTP status 503",
+				RetryCount:   2,
+				NextRetryAt:  &nextRetry,
+			},
+			{
+				Sequence:     2,
+				URL:          "https://example.com/next",
+				Normalized:   "https://example.com/next",
+				Status:       urlmanager.StatusPending,
+				Depth:        1,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+			},
+		}
+
+		snap := urlmanager.Snapshot{
+			Stats:        cp.Stats,
+			URLs:         cp.URLs,
+			LastSequence: 2,
+			CapturedAt:   now,
+		}
+		if _, err := cm.Save(cp.SessionID, cp.Config, snap, cp.CumulativeElapsed); err != nil {
+			t.Fatalf("cm.Save failed: %v", err)
+		}
+
+		loaded, err := LoadWithFallback(tempDir, opts)
+		if err != nil {
+			t.Fatalf("LoadWithFallback failed: %v", err)
+		}
+		if loaded.Stats.Retrying != 1 {
+			t.Fatalf("loaded Stats.Retrying = %d, want 1", loaded.Stats.Retrying)
+		}
+		gotItem := loaded.URLs[0]
+		if gotItem.Status != urlmanager.StatusRetrying || gotItem.RetryCount != 2 || gotItem.NextRetryAt == nil || !gotItem.NextRetryAt.Equal(nextRetry) {
+			t.Fatalf("loaded retrying URL mismatch: %+v", gotItem)
+		}
+
+		// Ensure SameDomainOnly is enforced on StatusRetrying items
+		outOfDomainCP := validTestCheckpoint()
+		outOfDomainCP.Config.SameDomainOnly = true
+		outOfDomainCP.URLs = []urlmanager.URLItem{
+			{
+				Sequence:     1,
+				URL:          "https://evil.com/retrying",
+				Normalized:   "https://evil.com/retrying",
+				Status:       urlmanager.StatusRetrying,
+				Depth:        1,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+				RetryCount:   1,
+				NextRetryAt:  &nextRetry,
+			},
+		}
+		if err := ValidateForRecovery(outOfDomainCP, opts); err == nil || !strings.Contains(err.Error(), "same-domain restriction") {
+			t.Fatalf("expected same-domain rejection for StatusRetrying item, got: %v", err)
+		}
+
+		// Ensure SSRF isDisallowedHostname is enforced on StatusRetrying items
+		ssrfCP := validTestCheckpoint()
+		ssrfCP.Config.SameDomainOnly = false
+		ssrfCP.URLs = []urlmanager.URLItem{
+			{
+				Sequence:     1,
+				URL:          "http://127.0.0.1:8080/retrying",
+				Normalized:   "http://127.0.0.1:8080/retrying",
+				Status:       urlmanager.StatusRetrying,
+				Depth:        1,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+				RetryCount:   1,
+				NextRetryAt:  &nextRetry,
+			},
+		}
+		if err := ValidateForRecovery(ssrfCP, opts); err == nil || !strings.Contains(err.Error(), "blocked without --allow-local") {
+			t.Fatalf("expected SSRF rejection for StatusRetrying loopback item, got: %v", err)
+		}
+	})
+
+	t.Run("NegativeAndOverflowBoundsRejectedAndQuarantined", func(t *testing.T) {
+		const maxDomainDelayMs = math.MaxInt64 / int64(time.Millisecond)
+
+		cases := []struct {
+			name    string
+			mutate  func(cp *Checkpoint)
+			wantErr string
+		}{
+			{
+				name: "NegativeDomainDelayMs",
+				mutate: func(cp *Checkpoint) {
+					cp.Config.DomainDelayMs = int64Ptr(-1)
+				},
+				wantErr: "invalid domainDelayMs",
+			},
+			{
+				name: "OverflowDomainDelayMsPlusOne",
+				mutate: func(cp *Checkpoint) {
+					cp.Config.DomainDelayMs = int64Ptr(maxDomainDelayMs + 1)
+				},
+				wantErr: "invalid domainDelayMs",
+			},
+			{
+				name: "OverflowDomainDelayMsMaxInt64",
+				mutate: func(cp *Checkpoint) {
+					cp.Config.DomainDelayMs = int64Ptr(math.MaxInt64)
+				},
+				wantErr: "invalid domainDelayMs",
+			},
+			{
+				name: "NegativeMaxRetries",
+				mutate: func(cp *Checkpoint) {
+					cp.Config.MaxRetries = intPtr(-1)
+				},
+				wantErr: "invalid maxRetries",
+			},
+			{
+				name: "NegativeRetryCount",
+				mutate: func(cp *Checkpoint) {
+					cp.URLs[2].Status = urlmanager.StatusRetrying
+					cp.URLs[2].RetryCount = -1
+				},
+				wantErr: "negative retryCount",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cp := validTestCheckpoint()
+				tc.mutate(cp)
+
+				err := ValidateForRecovery(cp, opts)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ValidateForRecovery err = %v, want substring %q", err, tc.wantErr)
+				}
+
+				// Verify LoadWithFallback quarantines the invalid primary checkpoint
+				tempDir := t.TempDir()
+				cm := NewCheckpointManager(tempDir)
+				snap := urlmanager.Snapshot{
+					Stats:        cp.Stats,
+					URLs:         cp.URLs,
+					LastSequence: 3,
+					CapturedAt:   time.Now().UTC(),
+				}
+				if _, saveErr := cm.Save(cp.SessionID, cp.Config, snap, cp.CumulativeElapsed); saveErr != nil {
+					t.Fatalf("cm.Save failed: %v", saveErr)
+				}
+
+				_, loadErr := LoadWithFallback(tempDir, opts)
+				if loadErr == nil || !strings.Contains(loadErr.Error(), tc.wantErr) {
+					t.Fatalf("LoadWithFallback err = %v, want substring %q", loadErr, tc.wantErr)
+				}
+
+				entries, _ := os.ReadDir(tempDir)
+				quarantined := false
+				for _, e := range entries {
+					if strings.HasPrefix(e.Name(), "checkpoint.corrupt.") {
+						quarantined = true
+						break
+					}
+				}
+				if !quarantined {
+					t.Errorf("expected invalid checkpoint to be quarantined with checkpoint.corrupt.* prefix")
+				}
+			})
+		}
+
+		// Boundary check: exact maxDomainDelayMs is accepted
+		validBoundary := validTestCheckpoint()
+		validBoundary.Config.DomainDelayMs = int64Ptr(maxDomainDelayMs)
+		if err := ValidateForRecovery(validBoundary, opts); err != nil {
+			t.Fatalf("expected exact maxDomainDelayMs=%d to be valid, got: %v", maxDomainDelayMs, err)
 		}
 	})
 }

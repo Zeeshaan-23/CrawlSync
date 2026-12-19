@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -295,6 +296,23 @@ func (h *apiHandler) handleCrawlStart(w http.ResponseWriter, r *http.Request) {
 		req.TimeoutSeconds = *dto.TimeoutSeconds
 	}
 
+	if dto.DomainDelayMs != nil {
+		const maxDomainDelayMs = math.MaxInt64 / int64(time.Millisecond)
+		if *dto.DomainDelayMs < 0 || *dto.DomainDelayMs > maxDomainDelayMs {
+			writeError(w, http.StatusBadRequest, "INVALID_CONFIGURATION", fmt.Sprintf("domain_delay_ms must be between 0 and %d", maxDomainDelayMs))
+			return
+		}
+		req.DomainDelayMs = dto.DomainDelayMs
+	}
+
+	if dto.MaxRetries != nil {
+		if *dto.MaxRetries < 0 {
+			writeError(w, http.StatusBadRequest, "INVALID_CONFIGURATION", "max_retries must be >= 0")
+			return
+		}
+		req.MaxRetries = dto.MaxRetries
+	}
+
 	req.SameDomain = dto.SameDomain
 	req.RespectRobots = dto.RespectRobots
 	if dto.Resume != nil {
@@ -322,6 +340,8 @@ func (h *apiHandler) handleCrawlStart(w http.ResponseWriter, r *http.Request) {
 		MaxDepth:           sessionInfo.MaxDepth,
 		SameDomain:         sessionInfo.SameDomain,
 		RespectRobots:      sessionInfo.RespectRobots,
+		DomainDelayMs:      sessionInfo.DomainDelayMs,
+		MaxRetries:         sessionInfo.MaxRetries,
 		StorageDir:         sessionInfo.StorageDir,
 		CheckpointDir:      sessionInfo.CheckpointDir,
 		CheckpointInterval: sessionInfo.CheckpointInterval.String(),
@@ -344,6 +364,8 @@ func (h *apiHandler) handleCrawlStatus(w http.ResponseWriter, r *http.Request) {
 		MaxDepth:          st.MaxDepth,
 		SameDomain:        st.SameDomain,
 		RespectRobots:     st.RespectRobots,
+		DomainDelayMs:     st.DomainDelayMs,
+		MaxRetries:        st.MaxRetries,
 		CumulativeElapsed: st.CumulativeElapsed.Milliseconds(),
 		IsResumed:         st.IsResumed,
 		IsPaused:          st.IsPaused,
@@ -365,6 +387,7 @@ func (h *apiHandler) handleCrawlStats(w http.ResponseWriter, r *http.Request) {
 		TotalDiscovered: stats.TotalDiscovered,
 		Pending:         stats.Pending,
 		InProgress:      stats.InProgress,
+		Retrying:        stats.Retrying,
 		Completed:       stats.Completed,
 		Failed:          stats.Failed,
 		RobotsBlocked:   stats.RobotsBlocked,

@@ -25,6 +25,8 @@ func main() {
 	checkpointInterval := flag.Duration("checkpoint-interval", 30*time.Second, "Interval between periodic checkpoints (e.g. 10s, 30s)")
 	allowLocal := flag.Bool("allow-local", false, "Allow crawling localhost/private IP addresses")
 	ignoreRobots := flag.Bool("ignore-robots", false, "Ignore robots.txt directives (use only for controlled local benchmarks/tests)")
+	domainDelay := flag.Duration("domain-delay", controller.DefaultDomainDelay, "Minimum delay between requests per domain (e.g. 500ms, 1s; 0 = unthrottled)")
+	maxRetries := flag.Int("max-retries", controller.DefaultMaxRetries, "Maximum retry attempts for transient errors (0 = disable retries)")
 	resume := flag.Bool("resume", false, "Resume crawl session from checkpoint")
 	retryFailed := flag.Bool("retry-failed", false, "Retry previously failed URLs when resuming")
 	storageDirFlag := flag.String("dir", "data/pages", "Storage directory for downloaded HTML pages")
@@ -34,6 +36,15 @@ func main() {
 	host := flag.String("host", "127.0.0.1", "REST API server bind host")
 	flag.Parse()
 
+	if *domainDelay < 0 {
+		fmt.Printf("[Config ERROR] Invalid domain-delay %v: must be >= 0\n", *domainDelay)
+		os.Exit(1)
+	}
+	if *maxRetries < 0 {
+		fmt.Printf("[Config ERROR] Invalid max-retries %d: must be >= 0\n", *maxRetries)
+		os.Exit(1)
+	}
+
 	explicitFlags := make(map[string]bool)
 	flag.Visit(func(f *flag.Flag) {
 		explicitFlags[f.Name] = true
@@ -42,7 +53,7 @@ func main() {
 	if *serve {
 		checkpointDir := resolveCheckpointDir(*checkpointDirFlag, *storageDirFlag, explicitFlags["checkpoint-dir"])
 		respectRobots := !*ignoreRobots
-		runServerMode(*host, *port, *storageDirFlag, checkpointDir, *workers, *checkpointInterval, *allowLocal, respectRobots, *resume, *retryFailed)
+		runServerMode(*host, *port, *storageDirFlag, checkpointDir, *workers, *checkpointInterval, *domainDelay, *maxRetries, *allowLocal, respectRobots, *resume, *retryFailed)
 		return
 	}
 
@@ -117,6 +128,22 @@ func main() {
 			respectRobots = !*ignoreRobots
 		}
 
+		resolvedDomainDelay := controller.DefaultDomainDelay
+		if cp.Config.DomainDelayMs != nil && *cp.Config.DomainDelayMs >= 0 {
+			resolvedDomainDelay = time.Duration(*cp.Config.DomainDelayMs) * time.Millisecond
+		}
+		if explicitFlags["domain-delay"] {
+			resolvedDomainDelay = *domainDelay
+		}
+
+		resolvedMaxRetries := controller.DefaultMaxRetries
+		if cp.Config.MaxRetries != nil && *cp.Config.MaxRetries >= 0 {
+			resolvedMaxRetries = *cp.Config.MaxRetries
+		}
+		if explicitFlags["max-retries"] {
+			resolvedMaxRetries = *maxRetries
+		}
+
 		cfg = controller.Config{
 			StartURL:           cp.Config.StartURL,
 			WorkerCount:        workerCount,
@@ -129,6 +156,8 @@ func main() {
 			SameDomainOnly:     cp.Config.SameDomainOnly,
 			AllowLocal:         *allowLocal, // Safety permissions come strictly from CLI
 			RespectRobots:      &respectRobots,
+			DomainDelay:        &resolvedDomainDelay,
+			MaxRetries:         &resolvedMaxRetries,
 			SessionID:          cp.SessionID,
 			CumulativeElapsed:  cp.CumulativeElapsed,
 			InitialSequence:    cp.Sequence,
@@ -153,6 +182,8 @@ func main() {
 		fmt.Printf("Max Depth:           %d\n", cfg.MaxDepth)
 		fmt.Printf("Allow Local IPs:     %t\n", cfg.AllowLocal)
 		fmt.Printf("Respect Robots:      %t\n", respectRobots)
+		fmt.Printf("Domain Delay:        %v\n", resolvedDomainDelay)
+		fmt.Printf("Max Retries:         %d\n", resolvedMaxRetries)
 		fmt.Printf("Retry Failed:        %t\n", *retryFailed)
 	} else {
 		if *maxDepth < -1 {
@@ -167,6 +198,8 @@ func main() {
 		}
 
 		respectRobots := !*ignoreRobots
+		dd := *domainDelay
+		mr := *maxRetries
 
 		cfg = controller.Config{
 			StartURL:           *targetURL,
@@ -180,6 +213,8 @@ func main() {
 			SameDomainOnly:     true,
 			AllowLocal:         *allowLocal,
 			RespectRobots:      &respectRobots,
+			DomainDelay:        &dd,
+			MaxRetries:         &mr,
 		}
 
 		fmt.Printf("Seed URL:            %s\n", *targetURL)
@@ -188,6 +223,8 @@ func main() {
 		fmt.Printf("Max Depth:           %d\n", *maxDepth)
 		fmt.Printf("Request Timeout:     %d seconds\n", *timeoutSec)
 		fmt.Printf("Checkpoint Interval: %v\n", *checkpointInterval)
+		fmt.Printf("Domain Delay:        %v\n", dd)
+		fmt.Printf("Max Retries:         %d\n", mr)
 		fmt.Printf("Allow Local IPs:     %t\n", *allowLocal)
 		fmt.Printf("Respect Robots:      %t\n", respectRobots)
 	}
@@ -223,6 +260,7 @@ func main() {
 	fmt.Printf("Discovered:      %d\n", stats.TotalDiscovered)
 	fmt.Printf("Completed:       %d\n", stats.Completed)
 	fmt.Printf("Pending:         %d\n", stats.Pending)
+	fmt.Printf("Retrying:        %d\n", stats.Retrying)
 	fmt.Printf("Failed:          %d\n", stats.Failed)
 	fmt.Printf("Robots Blocked:  %d\n", stats.RobotsBlocked)
 	fmt.Println("==================================================")
@@ -268,7 +306,7 @@ func resolveCheckpointDir(cliCheckpointDir, cliStorageDir string, explicitCheckp
 // OS CONCEPT - SERVICE DAEMONIZATION & CLEAN DECOUPLING:
 // The server operates as an HTTP service daemon without spawning any crawler
 // threads or controllers until an explicit client request is accepted.
-func runServerMode(host string, port int, storageDir, checkpointDir string, workers int, cpInterval time.Duration, allowLocal, respectRobots, resume, retryFailed bool) {
+func runServerMode(host string, port int, storageDir, checkpointDir string, workers int, cpInterval, domainDelay time.Duration, maxRetries int, allowLocal, respectRobots, resume, retryFailed bool) {
 	if port < 1 || port > 65535 {
 		fmt.Printf("[Server ERROR] Invalid port %d: must be between 1 and 65535\n", port)
 		os.Exit(1)
@@ -278,12 +316,16 @@ func runServerMode(host string, port int, storageDir, checkpointDir string, work
 		checkpointDir = filepath.Join(filepath.Dir(storageDir), "checkpoints")
 	}
 
+	dd := domainDelay
+	mr := maxRetries
 	svc := server.NewCrawlerService(server.ServiceOptions{
 		DefaultStorageDir:         storageDir,
 		DefaultCheckpointDir:      checkpointDir,
 		DefaultWorkerCount:        workers,
 		DefaultCheckpointInterval: cpInterval,
 		DefaultRespectRobots:      &respectRobots,
+		DefaultDomainDelay:        &dd,
+		DefaultMaxRetries:         &mr,
 		AllowLocal:                allowLocal,
 	})
 
@@ -325,6 +367,8 @@ func runServerMode(host string, port int, storageDir, checkpointDir string, work
 	fmt.Printf("Checkpoint Directory:%s\n", checkpointDir)
 	fmt.Printf("Default Workers:     %d\n", workers)
 	fmt.Printf("Checkpoint Interval: %v\n", cpInterval)
+	fmt.Printf("Domain Delay:        %v\n", dd)
+	fmt.Printf("Max Retries:         %d\n", mr)
 	fmt.Printf("Allow Local IPs:     %t\n", allowLocal)
 	fmt.Printf("Respect Robots:      %t\n", respectRobots)
 	if recoveredSession != nil {

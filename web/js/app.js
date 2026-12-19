@@ -253,6 +253,10 @@ document.addEventListener('DOMContentLoaded', () => {
         ? -1
         : (Number.isNaN(parsedDepth) ? 2 : parsedDepth);
       const timeoutVal = parseInt(document.getElementById('input-crawl-timeout')?.value || '10', 10);
+      const parsedDelay = parseInt(document.getElementById('input-crawl-domain-delay')?.value ?? '500', 10);
+      const domainDelayVal = Number.isNaN(parsedDelay) ? 500 : parsedDelay;
+      const parsedRetries = parseInt(document.getElementById('input-crawl-max-retries')?.value ?? '3', 10);
+      const maxRetriesVal = Number.isNaN(parsedRetries) ? 3 : parsedRetries;
       const sameDomainVal = document.getElementById('input-crawl-same-domain')?.checked ?? true;
       const isResume = checkResume ? checkResume.checked : false;
       const retryFailedVal = document.getElementById('input-crawl-retry-failed')?.checked ?? false;
@@ -262,6 +266,8 @@ document.addEventListener('DOMContentLoaded', () => {
         max_pages: maxPagesVal,
         max_depth: maxDepthVal,
         timeout_seconds: timeoutVal,
+        domain_delay_ms: domainDelayVal,
+        max_retries: maxRetriesVal,
         same_domain: sameDomainVal,
         resume: isResume,
         retry_failed: retryFailedVal

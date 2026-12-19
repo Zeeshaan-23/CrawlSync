@@ -2,10 +2,15 @@ package fetcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -361,6 +366,363 @@ func TestFetcher_RedirectSameDomain(t *testing.T) {
 		}
 		if res.StatusCode != http.StatusOK {
 			t.Errorf("StatusCode = %d, want 200", res.StatusCode)
+		}
+	})
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name     string
+		header   string
+		wantDur  time.Duration
+		wantBool bool
+	}{
+		{name: "empty", header: "", wantDur: 0, wantBool: false},
+		{name: "whitespace only", header: "   \t  ", wantDur: 0, wantBool: false},
+		{name: "zero seconds", header: "0", wantDur: 0, wantBool: true},
+		{name: "positive delta seconds", header: "5", wantDur: 5 * time.Second, wantBool: true},
+		{name: "whitespace around delta seconds", header: "  12  ", wantDur: 12 * time.Second, wantBool: true},
+		{name: "negative seconds rejected", header: "-3", wantDur: 0, wantBool: false},
+		{name: "int64 duration overflow clamped", header: "99999999999999", wantDur: time.Duration(math.MaxInt64), wantBool: true},
+		{name: "int64 parse range overflow clamped", header: "99999999999999999999999", wantDur: time.Duration(math.MaxInt64), wantBool: true},
+		{name: "int64 parse range underflow rejected", header: "-99999999999999999999999", wantDur: 0, wantBool: false},
+		{name: "malformed value", header: "not-a-date", wantDur: 0, wantBool: false},
+		{name: "future IMF-fixdate", header: fixedNow.Add(12 * time.Second).UTC().Format(http.TimeFormat), wantDur: 12 * time.Second, wantBool: true},
+		{name: "future RFC850 date", header: fixedNow.Add(25 * time.Second).UTC().Format(time.RFC850), wantDur: 25 * time.Second, wantBool: true},
+		{name: "past HTTP-date clamps to zero", header: fixedNow.Add(-5 * time.Second).UTC().Format(http.TimeFormat), wantDur: 0, wantBool: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotDur, gotOK := parseRetryAfter(tc.header, fixedNow)
+			if gotDur != tc.wantDur || gotOK != tc.wantBool {
+				t.Fatalf("parseRetryAfter(%q) = (%v, %v), want (%v, %v)", tc.header, gotDur, gotOK, tc.wantDur, tc.wantBool)
+			}
+
+			// Idempotency: identical header + timestamp must always return identical output.
+			gotDur2, gotOK2 := parseRetryAfter(tc.header, fixedNow)
+			if gotDur2 != gotDur || gotOK2 != gotOK {
+				t.Fatalf("non-idempotent parseRetryAfter(%q): first=(%v,%v), second=(%v,%v)", tc.header, gotDur, gotOK, gotDur2, gotOK2)
+			}
+		})
+	}
+}
+
+func TestFetcher_RetryAfterHeaders(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/429-delta":
+			w.Header().Set("Retry-After", "3")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/503-zero":
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/429-http-date":
+			w.Header().Set("Retry-After", time.Now().Add(65*time.Second).UTC().Format(http.TimeFormat))
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/503-no-header":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/404-with-header":
+			w.Header().Set("Retry-After", "10")
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer ts.Close()
+
+	f := New(Config{
+		Timeout:    2 * time.Second,
+		AllowLocal: true,
+	})
+
+	t.Run("429 delta seconds", func(t *testing.T) {
+		res := f.Fetch(context.Background(), ts.URL+"/429-delta")
+		if res.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("StatusCode = %d, want 429", res.StatusCode)
+		}
+		if res.Error == nil || !res.Retryable || !res.HasRetryAfter || res.RetryAfter != 3*time.Second {
+			t.Fatalf("got Error=%v Retryable=%v HasRetryAfter=%v RetryAfter=%v; want err, true, true, 3s",
+				res.Error, res.Retryable, res.HasRetryAfter, res.RetryAfter)
+		}
+	})
+
+	t.Run("503 Retry-After 0 sets HasRetryAfter true", func(t *testing.T) {
+		res := f.Fetch(context.Background(), ts.URL+"/503-zero")
+		if res.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("StatusCode = %d, want 503", res.StatusCode)
+		}
+		if res.Error == nil || !res.Retryable || !res.HasRetryAfter || res.RetryAfter != 0 {
+			t.Fatalf("got Error=%v Retryable=%v HasRetryAfter=%v RetryAfter=%v; want err, true, true, 0",
+				res.Error, res.Retryable, res.HasRetryAfter, res.RetryAfter)
+		}
+	})
+
+	t.Run("429 HTTP-date +65s exceeds 60s accounting for 1s truncation", func(t *testing.T) {
+		res := f.Fetch(context.Background(), ts.URL+"/429-http-date")
+		if res.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("StatusCode = %d, want 429", res.StatusCode)
+		}
+		if res.Error == nil || !res.Retryable || !res.HasRetryAfter || res.RetryAfter <= 60*time.Second {
+			t.Fatalf("got Error=%v Retryable=%v HasRetryAfter=%v RetryAfter=%v; want err, true, true, >60s",
+				res.Error, res.Retryable, res.HasRetryAfter, res.RetryAfter)
+		}
+	})
+
+	t.Run("503 without Retry-After leaves HasRetryAfter false", func(t *testing.T) {
+		res := f.Fetch(context.Background(), ts.URL+"/503-no-header")
+		if res.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("StatusCode = %d, want 503", res.StatusCode)
+		}
+		if res.Error == nil || !res.Retryable || res.HasRetryAfter || res.RetryAfter != 0 {
+			t.Fatalf("got Error=%v Retryable=%v HasRetryAfter=%v RetryAfter=%v; want err, true, false, 0",
+				res.Error, res.Retryable, res.HasRetryAfter, res.RetryAfter)
+		}
+	})
+
+	t.Run("404 does not parse Retry-After or mark Retryable", func(t *testing.T) {
+		res := f.Fetch(context.Background(), ts.URL+"/404-with-header")
+		if res.StatusCode != http.StatusNotFound {
+			t.Fatalf("StatusCode = %d, want 404", res.StatusCode)
+		}
+		if res.Error == nil || res.Retryable || res.HasRetryAfter || res.RetryAfter != 0 {
+			t.Fatalf("got Error=%v Retryable=%v HasRetryAfter=%v RetryAfter=%v; want err, false, false, 0",
+				res.Error, res.Retryable, res.HasRetryAfter, res.RetryAfter)
+		}
+	})
+}
+
+func TestFetcher_TransientNetworkAndTimeoutClassification(t *testing.T) {
+	t.Run("per-request http.Client.Timeout is retryable without wrapping context.DeadlineExceeded", func(t *testing.T) {
+		done := make(chan struct{})
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}))
+		defer ts.Close()
+		defer close(done)
+
+		f := New(Config{
+			Timeout:    60 * time.Millisecond,
+			AllowLocal: true,
+		})
+
+		res := f.Fetch(context.Background(), ts.URL)
+		if res.Error == nil {
+			t.Fatal("expected timeout error, got nil")
+		}
+		if !res.Retryable {
+			t.Errorf("expected Retryable = true on per-request Client.Timeout, got false (err=%v)", res.Error)
+		}
+		if errors.Is(res.Error, context.DeadlineExceeded) {
+			t.Errorf("expected Client.Timeout error not to wrap context.DeadlineExceeded, got %v", res.Error)
+		}
+	})
+
+	t.Run("mid-body http.Client.Timeout is retryable without wrapping context.DeadlineExceeded", func(t *testing.T) {
+		done := make(chan struct{})
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "<html><body>partial")
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}))
+		defer ts.Close()
+		defer close(done)
+
+		f := New(Config{
+			Timeout:    60 * time.Millisecond,
+			AllowLocal: true,
+		})
+
+		res := f.Fetch(context.Background(), ts.URL)
+		if res.Error == nil {
+			t.Fatal("expected mid-body timeout error, got nil")
+		}
+		if !res.Retryable {
+			t.Errorf("expected Retryable = true on mid-body Client.Timeout, got false (err=%v)", res.Error)
+		}
+		if errors.Is(res.Error, context.DeadlineExceeded) {
+			t.Errorf("expected mid-body Client.Timeout error not to wrap context.DeadlineExceeded, got %v", res.Error)
+		}
+	})
+
+	t.Run("mid-body connection close / unexpected EOF is retryable", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("ResponseWriter does not implement http.Hijacker")
+				return
+			}
+			conn, buf, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("Hijack failed: %v", err)
+				return
+			}
+			defer conn.Close()
+
+			_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1024\r\n\r\n<html>partial")
+			_ = buf.Flush()
+		}))
+		defer ts.Close()
+
+		f := New(Config{
+			Timeout:    2 * time.Second,
+			AllowLocal: true,
+		})
+
+		res := f.Fetch(context.Background(), ts.URL)
+		if res.Error == nil {
+			t.Fatal("expected EOF error on abrupt mid-body connection close, got nil")
+		}
+		if !errors.Is(res.Error, io.ErrUnexpectedEOF) && !errors.Is(res.Error, io.EOF) {
+			t.Errorf("expected io.ErrUnexpectedEOF or io.EOF, got %v", res.Error)
+		}
+		if !res.Retryable {
+			t.Errorf("expected Retryable = true on mid-body EOF, got false (err=%v)", res.Error)
+		}
+	})
+
+	t.Run("parent context.Canceled returns non-retryable context.Canceled", func(t *testing.T) {
+		started := make(chan struct{})
+		done := make(chan struct{})
+		var once sync.Once
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			once.Do(func() { close(started) })
+			select {
+			case <-r.Context().Done():
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}))
+		defer ts.Close()
+		defer close(done)
+
+		f := New(Config{
+			Timeout:    2 * time.Second,
+			AllowLocal: true,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		resCh := make(chan FetchResult, 1)
+		go func() {
+			resCh <- f.Fetch(ctx, ts.URL)
+		}()
+
+		<-started
+		cancel()
+
+		res := <-resCh
+		if res.Error == nil {
+			t.Fatal("expected context.Canceled error, got nil")
+		}
+		if res.Retryable {
+			t.Errorf("expected Retryable = false when parent ctx canceled, got true (err=%v)", res.Error)
+		}
+		if !errors.Is(res.Error, context.Canceled) {
+			t.Errorf("expected errors.Is(res.Error, context.Canceled), got %v", res.Error)
+		}
+	})
+
+	t.Run("errSSRFBlocked is never retryable", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = fmt.Fprint(w, "<html><body>Blocked</body></html>")
+		}))
+		defer ts.Close()
+
+		f := New(Config{
+			Timeout:    2 * time.Second,
+			AllowLocal: false,
+		})
+
+		res := f.Fetch(context.Background(), ts.URL)
+		if res.Error == nil {
+			t.Fatal("expected SSRF block error, got nil")
+		}
+		if res.Retryable {
+			t.Errorf("expected Retryable = false on errSSRFBlocked, got true (err=%v)", res.Error)
+		}
+		if !errors.Is(res.Error, errSSRFBlocked) {
+			t.Errorf("expected errors.Is(res.Error, errSSRFBlocked), got %v", res.Error)
+		}
+	})
+
+	t.Run("errCrossDomainRedirect is never retryable", func(t *testing.T) {
+		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://evil.example/phish", http.StatusFound)
+		}))
+		defer redirector.Close()
+
+		f := New(Config{
+			Timeout:        2 * time.Second,
+			AllowLocal:     true,
+			SameDomainOnly: true,
+		})
+
+		res := f.Fetch(context.Background(), redirector.URL)
+		if res.Error == nil {
+			t.Fatal("expected cross-domain redirect error, got nil")
+		}
+		if res.Retryable {
+			t.Errorf("expected Retryable = false on errCrossDomainRedirect, got true (err=%v)", res.Error)
+		}
+		if !errors.Is(res.Error, errCrossDomainRedirect) {
+			t.Errorf("expected errors.Is(res.Error, errCrossDomainRedirect), got %v", res.Error)
+		}
+	})
+
+	t.Run("errTooManyRedirects over 10 hops is never retryable", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hop, _ := strconv.Atoi(r.URL.Query().Get("hop"))
+			http.Redirect(w, r, fmt.Sprintf("/loop?hop=%d", hop+1), http.StatusFound)
+		}))
+		defer ts.Close()
+
+		f := New(Config{
+			Timeout:    2 * time.Second,
+			AllowLocal: true,
+		})
+
+		res := f.Fetch(context.Background(), ts.URL+"/loop?hop=0")
+		if res.Error == nil {
+			t.Fatal("expected too many redirects error, got nil")
+		}
+		if res.Retryable {
+			t.Errorf("expected Retryable = false on errTooManyRedirects, got true (err=%v)", res.Error)
+		}
+		if !errors.Is(res.Error, errTooManyRedirects) {
+			t.Errorf("expected errors.Is(res.Error, errTooManyRedirects), got %v", res.Error)
+		}
+	})
+
+	t.Run("invalid URLs and schemes are never retryable", func(t *testing.T) {
+		f := New(Config{
+			Timeout:    2 * time.Second,
+			AllowLocal: true,
+		})
+
+		for _, badURL := range []string{"http://[::1", "ftp://example.com/file", "http:///missing-host"} {
+			res := f.Fetch(context.Background(), badURL)
+			if res.Error == nil {
+				t.Fatalf("expected error for %q, got nil", badURL)
+			}
+			if res.Retryable {
+				t.Errorf("expected Retryable = false for %q, got true (err=%v)", badURL, res.Error)
+			}
 		}
 	})
 }

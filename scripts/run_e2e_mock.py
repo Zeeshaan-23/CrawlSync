@@ -145,6 +145,7 @@ def check_full_cli_crawl(binary: str, port: int, work_dir: str, strict_http_erro
         "-workers", "4",
         "-max-pages", "100",
         "-max-depth", "6",
+        "-domain-delay", "0",
         "-allow-local",
         "-dir", pages_dir,
         "-checkpoint-dir", cp_dir,
@@ -188,6 +189,7 @@ def check_duplicate_detection(binary: str, port: int, work_dir: str) -> None:
         "-workers", "4",
         "-max-pages", "20",
         "-max-depth", "4",
+        "-domain-delay", "0",
         "-allow-local",
         "-dir", pages_dir,
         "-checkpoint-dir", cp_dir,
@@ -221,6 +223,8 @@ def check_strict_http_500(binary: str, port: int, work_dir: str) -> None:
         binary,
         "-url", f"http://127.0.0.1:{port}/status-500",
         "-max-pages", "1",
+        "-domain-delay", "0",
+        "-max-retries", "0",
         "-allow-local",
         "-dir", pages_dir,
         "-checkpoint-dir", cp_dir,
@@ -278,6 +282,7 @@ def check_robots_compliance(binary: str, port: int, work_dir: str) -> None:
             binary,
             "-url", f"http://127.0.0.1:{port}/robots-blocked.html",
             "-max-pages", "1",
+            "-domain-delay", "0",
             "-allow-local",
             "-dir", pages_dir,
             "-checkpoint-dir", cp_dir,
@@ -327,6 +332,128 @@ def check_robots_compliance(binary: str, port: int, work_dir: str) -> None:
     print("  PASS: /robots-blocked.html blocked by default (robots_blocked=1, 0 files) and fetched with -ignore-robots (200, 1 file)")
 
 
+def check_retry_backoff_and_429(binary: str, port: int, work_dir: str) -> None:
+    print("[3d/4] Verifying retry/backoff recovery (/flaky-503) and Retry-After adherence (/rate-limited-429)...")
+
+    # Sub-check A: /flaky-503 (503 x2 -> 200 OK)
+    flaky_pages = os.path.join(work_dir, "flaky503_pages")
+    flaky_cp = os.path.join(work_dir, "flaky503_cp")
+    os.makedirs(flaky_pages, exist_ok=True)
+    os.makedirs(flaky_cp, exist_ok=True)
+
+    cmd_503 = [
+        binary,
+        "-url", f"http://127.0.0.1:{port}/flaky-503",
+        "-max-pages", "1",
+        "-allow-local",
+        "-domain-delay", "0",
+        "-max-retries", "3",
+        "-dir", flaky_pages,
+        "-checkpoint-dir", flaky_cp,
+    ]
+    res_503 = subprocess.run(cmd_503, capture_output=True, text=True, timeout=30)
+    assert res_503.returncode == 0, f"/flaky-503 crawl failed ({res_503.returncode}):\n{res_503.stdout}\n{res_503.stderr}"
+
+    cp_503_path = os.path.join(flaky_cp, "checkpoint.json")
+    assert os.path.isfile(cp_503_path), "checkpoint.json was not created for /flaky-503"
+    with open(cp_503_path, "r", encoding="utf-8") as f:
+        cp_503 = json.load(f)
+
+    urls_503 = cp_503.get("urls", [])
+    assert len(urls_503) == 1, f"Expected 1 URL record for /flaky-503, got {len(urls_503)}"
+    assert urls_503[0].get("status") == "completed", f"Expected status='completed', got {urls_503[0].get('status')!r}"
+    assert urls_503[0].get("status_code") == 200, f"Expected status_code=200, got {urls_503[0].get('status_code')!r}"
+    assert urls_503[0].get("retry_count") == 2, f"Expected retry_count=2, got {urls_503[0].get('retry_count')!r}"
+    assert urls_503[0].get("error_message", "") == "", (
+        f"Expected empty error_message after recovery, got {urls_503[0].get('error_message')!r}"
+    )
+    assert cp_503.get("stats", {}).get("retrying") == 0, f"Expected stats.retrying=0, got {cp_503.get('stats', {})}"
+    assert cp_503.get("stats", {}).get("failed") == 0, f"Expected stats.failed=0, got {cp_503.get('stats', {})}"
+    saved_503 = glob.glob(os.path.join(flaky_pages, "**", "*.html"), recursive=True)
+    assert len(saved_503) == 1, f"Expected 1 saved .html file for /flaky-503, found {saved_503}"
+
+    # Sub-check B: /rate-limited-429 (429 Retry-After: 1 -> 200 OK)
+    rl_pages = os.path.join(work_dir, "rl429_pages")
+    rl_cp = os.path.join(work_dir, "rl429_cp")
+    os.makedirs(rl_pages, exist_ok=True)
+    os.makedirs(rl_cp, exist_ok=True)
+
+    cmd_429 = [
+        binary,
+        "-url", f"http://127.0.0.1:{port}/rate-limited-429",
+        "-max-pages", "1",
+        "-allow-local",
+        "-domain-delay", "0",
+        "-max-retries", "3",
+        "-dir", rl_pages,
+        "-checkpoint-dir", rl_cp,
+    ]
+    t0 = time.monotonic()
+    res_429 = subprocess.run(cmd_429, capture_output=True, text=True, timeout=30)
+    elapsed_429 = time.monotonic() - t0
+    assert res_429.returncode == 0, f"/rate-limited-429 crawl failed ({res_429.returncode}):\n{res_429.stdout}\n{res_429.stderr}"
+    assert elapsed_429 >= 0.9, f"Expected >= 0.9s elapsed for Retry-After: 1, got {elapsed_429:.3f}s"
+
+    cp_429_path = os.path.join(rl_cp, "checkpoint.json")
+    assert os.path.isfile(cp_429_path), "checkpoint.json was not created for /rate-limited-429"
+    with open(cp_429_path, "r", encoding="utf-8") as f:
+        cp_429 = json.load(f)
+
+    urls_429 = cp_429.get("urls", [])
+    assert len(urls_429) == 1, f"Expected 1 URL record for /rate-limited-429, got {len(urls_429)}"
+    assert urls_429[0].get("status") == "completed", f"Expected status='completed', got {urls_429[0].get('status')!r}"
+    assert urls_429[0].get("status_code") == 200, f"Expected status_code=200, got {urls_429[0].get('status_code')!r}"
+    assert urls_429[0].get("retry_count") == 1, f"Expected retry_count=1, got {urls_429[0].get('retry_count')!r}"
+    assert urls_429[0].get("error_message", "") == "", (
+        f"Expected empty error_message after 429 recovery, got {urls_429[0].get('error_message')!r}"
+    )
+    saved_429 = glob.glob(os.path.join(rl_pages, "**", "*.html"), recursive=True)
+    assert len(saved_429) == 1, f"Expected 1 saved .html file for /rate-limited-429, found {saved_429}"
+
+    print(f"  PASS: /flaky-503 recovered (retry_count=2) and /rate-limited-429 respected Retry-After: 1 ({elapsed_429:.2f}s, retry_count=1)")
+
+
+def check_domain_rate_pacing(binary: str, port: int, work_dir: str) -> None:
+    print("[3e/4] Verifying multi-worker per-domain rate pacing (/paced-index.html)...")
+    paced_pages = os.path.join(work_dir, "paced_pages")
+    paced_cp = os.path.join(work_dir, "paced_cp")
+    os.makedirs(paced_pages, exist_ok=True)
+    os.makedirs(paced_cp, exist_ok=True)
+
+    cmd = [
+        binary,
+        "-url", f"http://127.0.0.1:{port}/paced-index.html",
+        "-workers", "4",
+        "-max-pages", "5",
+        "-max-depth", "1",
+        "-ignore-robots",
+        "-allow-local",
+        "-domain-delay", "300ms",
+        "-dir", paced_pages,
+        "-checkpoint-dir", paced_cp,
+    ]
+    t0 = time.monotonic()
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    elapsed = time.monotonic() - t0
+    assert res.returncode == 0, f"Rate pacing crawl failed ({res.returncode}):\n{res.stdout}\n{res.stderr}"
+
+    cp_path = os.path.join(paced_cp, "checkpoint.json")
+    assert os.path.isfile(cp_path), "checkpoint.json was not created for /paced-index.html"
+    with open(cp_path, "r", encoding="utf-8") as f:
+        cp = json.load(f)
+
+    urls = cp.get("urls", [])
+    assert len(urls) == 5, f"Expected 5 URLs for paced crawl, got {len(urls)}"
+    completed = [u for u in urls if u.get("status") == "completed"]
+    assert len(completed) == 5, f"Expected all 5 URLs completed, got {len(completed)}"
+    assert cp.get("config", {}).get("domainDelayMs") == 300, (
+        f"Expected config.domainDelayMs=300, got {cp.get('config', {})}"
+    )
+    assert elapsed >= 0.50, f"Expected >= 0.50s elapsed for 5 requests with 300ms delay & burst 3, got {elapsed:.3f}s"
+
+    print(f"  PASS: 5 pages across 4 workers paced at 300ms ({elapsed:.2f}s >= 0.50s, domainDelayMs=300)")
+
+
 def check_server_pause_resume(binary: str, root_dir: str, work_dir: str) -> None:
     print("[4/4] Running server-mode Pause -> Checkpoint -> Resume E2E...")
     site_port = find_free_port()
@@ -360,6 +487,7 @@ def check_server_pause_resume(binary: str, root_dir: str, work_dir: str) -> None
             "workers": 2,
             "max_pages": 20,
             "max_depth": 3,
+            "domain_delay_ms": 0,
         })
         assert status in (200, 202), f"Start failed ({status}): {body}"
 
@@ -431,6 +559,8 @@ def main() -> int:
             if args.strict_http_errors:
                 check_strict_http_500(binary_path, port, work_dir)
             check_robots_compliance(binary_path, port, work_dir)
+            check_retry_backoff_and_429(binary_path, port, work_dir)
+            check_domain_rate_pacing(binary_path, port, work_dir)
         finally:
             stop_process(mock_proc)
 

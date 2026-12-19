@@ -129,7 +129,7 @@ const Components = {
 
   /**
    * Render URL Status Badge.
-   * @param {string} status 'pending' | 'in_progress' | 'completed' | 'failed'
+   * @param {string} status 'pending' | 'retrying' | 'in_progress' | 'completed' | 'failed'
    * @returns {string} HTML string
    */
   renderURLStatusBadge(status) {
@@ -149,6 +149,10 @@ const Components = {
       case 'pending':
         cls = 'badge-url-pending';
         text = 'Pending';
+        break;
+      case 'retrying':
+        cls = 'badge-url-retrying';
+        text = 'Retrying';
         break;
       case 'failed':
         cls = 'badge-url-failed';
@@ -230,14 +234,24 @@ const Components = {
     const pathTitle = this.escapeHTML(rawPath || '--');
     const pathDisplay = rawPath ? this.escapeHTML(this.truncate(rawPath, 25)) : '--';
 
+    let retryMetaHTML = '';
+    if (item.retry_count > 0 || item.next_retry_at) {
+      let retryMetaText = `attempt ${item.retry_count || 0}`;
+      if (item.next_retry_at && item.status === 'retrying') {
+        retryMetaText += ` • next retry ${this.formatTime(item.next_retry_at)}`;
+      }
+      retryMetaHTML = `<div class="url-retry-meta">${this.escapeHTML(retryMetaText)}</div>`;
+    }
+
     return `
-      <tr class="url-table-row status-${item.status}">
+      <tr class="url-table-row status-${this.escapeHTML(item.status)}">
         <td class="col-seq">#${item.sequence}</td>
         <td class="col-url" title="${this.escapeHTML(rawURL)}">
           <a href="${this.escapeHTML(rawURL)}" target="_blank" rel="noopener noreferrer" class="url-link">
             ${this.escapeHTML(this.truncate(rawURL, 65))}
           </a>
           ${item.error_message ? `<div class="url-error" title="${this.escapeHTML(item.error_message)}">${this.escapeHTML(this.truncate(item.error_message, 40))}</div>` : ''}
+          ${retryMetaHTML}
         </td>
         <td class="col-status">${statusBadge}</td>
         <td class="col-depth"><span class="depth-badge">d:${item.depth}</span></td>

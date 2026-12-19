@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -860,7 +862,10 @@ func TestService_ResumePreservesMaxDepthZeroAndUnlimited(t *testing.T) {
 	}
 }
 
-func boolPtr(v bool) *bool { return &v }
+func boolPtr(v bool) *bool               { return &v }
+func int64Ptr(v int64) *int64           { return &v }
+func intPtr(v int) *int                 { return &v }
+func durationPtr(d time.Duration) *time.Duration { return &d }
 
 func TestService_ResumePreservesRespectRobots(t *testing.T) {
 	var blockedHits atomic.Int64
@@ -1206,6 +1211,211 @@ func TestService_ResumePreservesRespectRobots(t *testing.T) {
 		}
 		if !strings.Contains(item.ErrorMessage, "private/local IP blocked") {
 			t.Errorf("expected private/local IP blocked error, got: %q", item.ErrorMessage)
+		}
+	})
+}
+
+func TestService_ResumePreservesDomainDelayAndMaxRetries(t *testing.T) {
+	ts := createTestHTTPSite()
+	defer ts.Close()
+
+	t.Run("DefaultsAndExplicitZeroCheckpointRoundTrip", func(t *testing.T) {
+		tempDir, err := os.MkdirTemp("", "crawlsync_svc_rate_zero_*")
+		if err != nil {
+			t.Fatalf("failed creating temp dir: %v", err)
+		}
+		defer os.RemoveAll(tempDir)
+
+		pagesDir := filepath.Join(tempDir, "pages")
+		cpDir := filepath.Join(tempDir, "checkpoints")
+
+		s := NewCrawlerService(ServiceOptions{
+			DefaultStorageDir:    pagesDir,
+			DefaultCheckpointDir: cpDir,
+			AllowLocal:           true,
+		})
+
+		// Idle defaults: 500ms, 3 retries
+		idle := s.GetStatus()
+		if idle.DomainDelayMs != 500 || idle.MaxRetries != 3 {
+			t.Fatalf("idle GetStatus() = (%d, %d), want (500, 3)", idle.DomainDelayMs, idle.MaxRetries)
+		}
+
+		// Start with explicit 0 overrides
+		started, err := s.StartCrawl(StartCrawlRequest{
+			URL:           ts.URL + "/",
+			Workers:       1,
+			MaxPages:      5,
+			DomainDelayMs: int64Ptr(0),
+			MaxRetries:    intPtr(0),
+			PauseOnStart:  true,
+		})
+		if err != nil {
+			t.Fatalf("StartCrawl failed: %v", err)
+		}
+		if started.DomainDelayMs != 0 || started.MaxRetries != 0 {
+			t.Fatalf("started = (%d, %d), want (0, 0)", started.DomainDelayMs, started.MaxRetries)
+		}
+		if st := s.GetStatus(); st.DomainDelayMs != 0 || st.MaxRetries != 0 {
+			t.Fatalf("GetStatus() = (%d, %d), want (0, 0)", st.DomainDelayMs, st.MaxRetries)
+		}
+		if sess, err := s.GetSessionInfo(); err != nil || sess.DomainDelayMs != 0 || sess.MaxRetries != 0 {
+			t.Fatalf("GetSessionInfo() = (%v, err=%v), want (0, 0)", sess, err)
+		}
+
+		cp, err := s.CreateCheckpoint()
+		if err != nil {
+			t.Fatalf("CreateCheckpoint failed: %v", err)
+		}
+		if cp.Config.DomainDelayMs == nil || *cp.Config.DomainDelayMs != 0 {
+			t.Fatalf("cp.Config.DomainDelayMs = %v, want *0", cp.Config.DomainDelayMs)
+		}
+		if cp.Config.MaxRetries == nil || *cp.Config.MaxRetries != 0 {
+			t.Fatalf("cp.Config.MaxRetries = %v, want *0", cp.Config.MaxRetries)
+		}
+
+		rawCP, err := os.ReadFile(filepath.Join(cpDir, state.CheckpointFileName))
+		if err != nil {
+			t.Fatalf("failed reading checkpoint.json: %v", err)
+		}
+		if !strings.Contains(string(rawCP), `"domainDelayMs": 0`) || !strings.Contains(string(rawCP), `"maxRetries": 0`) {
+			t.Errorf("checkpoint.json missing explicit 0 fields:\n%s", string(rawCP))
+		}
+
+		if err := s.StopCrawl(); err != nil {
+			t.Fatalf("StopCrawl failed: %v", err)
+		}
+
+		// Resume without overrides preserves checkpoint 0s even when ServiceOptions defaults differ
+		customDefaultSvc := NewCrawlerService(ServiceOptions{
+			DefaultStorageDir:    pagesDir,
+			DefaultCheckpointDir: cpDir,
+			DefaultDomainDelay:   durationPtr(250 * time.Millisecond),
+			DefaultMaxRetries:    intPtr(5),
+			AllowLocal:           true,
+		})
+		resumed, err := customDefaultSvc.StartCrawl(StartCrawlRequest{
+			Resume:       true,
+			PauseOnStart: true,
+		})
+		if err != nil {
+			t.Fatalf("resume StartCrawl failed: %v", err)
+		}
+		if resumed.DomainDelayMs != 0 || resumed.MaxRetries != 0 {
+			t.Fatalf("resumed = (%d, %d), want checkpoint (0, 0) to beat ServiceOptions defaults", resumed.DomainDelayMs, resumed.MaxRetries)
+		}
+		_ = customDefaultSvc.StopCrawl()
+	})
+
+	t.Run("ServiceOptionsDefaultsAndPrecedence", func(t *testing.T) {
+		tempDir, err := os.MkdirTemp("", "crawlsync_svc_rate_prec_*")
+		if err != nil {
+			t.Fatalf("failed creating temp dir: %v", err)
+		}
+		defer os.RemoveAll(tempDir)
+
+		pagesDir := filepath.Join(tempDir, "pages")
+		cpDir := filepath.Join(tempDir, "checkpoints")
+
+		svc := NewCrawlerService(ServiceOptions{
+			DefaultStorageDir:    pagesDir,
+			DefaultCheckpointDir: cpDir,
+			DefaultDomainDelay:   durationPtr(150 * time.Millisecond),
+			DefaultMaxRetries:    intPtr(4),
+			AllowLocal:           true,
+		})
+
+		idle := svc.GetStatus()
+		if idle.DomainDelayMs != 150 || idle.MaxRetries != 4 {
+			t.Fatalf("idle GetStatus() = (%d, %d), want (150, 4)", idle.DomainDelayMs, idle.MaxRetries)
+		}
+
+		// New crawl inherits ServiceOptions defaults
+		started, err := svc.StartCrawl(StartCrawlRequest{
+			URL:          ts.URL + "/",
+			Workers:      1,
+			MaxPages:     5,
+			PauseOnStart: true,
+		})
+		if err != nil {
+			t.Fatalf("StartCrawl failed: %v", err)
+		}
+		if started.DomainDelayMs != 150 || started.MaxRetries != 4 {
+			t.Fatalf("started = (%d, %d), want (150, 4)", started.DomainDelayMs, started.MaxRetries)
+		}
+		if _, err := svc.CreateCheckpoint(); err != nil {
+			t.Fatalf("CreateCheckpoint failed: %v", err)
+		}
+		if err := svc.StopCrawl(); err != nil {
+			t.Fatalf("StopCrawl failed: %v", err)
+		}
+
+		// Explicit request overrides beat checkpoint and ServiceOptions defaults on resume
+		resumedOverride, err := svc.StartCrawl(StartCrawlRequest{
+			Resume:        true,
+			DomainDelayMs: int64Ptr(75),
+			MaxRetries:    intPtr(1),
+			PauseOnStart:  true,
+		})
+		if err != nil {
+			t.Fatalf("resume override StartCrawl failed: %v", err)
+		}
+		if resumedOverride.DomainDelayMs != 75 || resumedOverride.MaxRetries != 1 {
+			t.Fatalf("resumedOverride = (%d, %d), want (75, 1)", resumedOverride.DomainDelayMs, resumedOverride.MaxRetries)
+		}
+		_ = svc.StopCrawl()
+
+		// Negative ServiceOptions defaults are clamped safely to 0
+		negSvc := NewCrawlerService(ServiceOptions{
+			DefaultStorageDir:    pagesDir,
+			DefaultCheckpointDir: cpDir,
+			DefaultDomainDelay:   durationPtr(-100 * time.Millisecond),
+			DefaultMaxRetries:    intPtr(-2),
+			AllowLocal:           true,
+		})
+		if st := negSvc.GetStatus(); st.DomainDelayMs != 0 || st.MaxRetries != 0 {
+			t.Fatalf("clamped idle GetStatus() = (%d, %d), want (0, 0)", st.DomainDelayMs, st.MaxRetries)
+		}
+	})
+
+	t.Run("InvalidConfigurationRejected", func(t *testing.T) {
+		tempDir, err := os.MkdirTemp("", "crawlsync_svc_rate_invalid_*")
+		if err != nil {
+			t.Fatalf("failed creating temp dir: %v", err)
+		}
+		defer os.RemoveAll(tempDir)
+
+		svc := NewCrawlerService(ServiceOptions{
+			DefaultStorageDir:    filepath.Join(tempDir, "pages"),
+			DefaultCheckpointDir: filepath.Join(tempDir, "checkpoints"),
+			AllowLocal:           true,
+		})
+
+		cases := []struct {
+			name string
+			req  StartCrawlRequest
+		}{
+			{
+				name: "NegativeDomainDelayMs",
+				req:  StartCrawlRequest{URL: ts.URL + "/", DomainDelayMs: int64Ptr(-1)},
+			},
+			{
+				name: "OverflowDomainDelayMs",
+				req:  StartCrawlRequest{URL: ts.URL + "/", DomainDelayMs: int64Ptr(math.MaxInt64)},
+			},
+			{
+				name: "NegativeMaxRetries",
+				req:  StartCrawlRequest{URL: ts.URL + "/", MaxRetries: intPtr(-1)},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := svc.StartCrawl(tc.req)
+				if !errors.Is(err, ErrInvalidConfiguration) {
+					t.Fatalf("expected ErrInvalidConfiguration, got: %v", err)
+				}
+			})
 		}
 	})
 }

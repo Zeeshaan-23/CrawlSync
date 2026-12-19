@@ -256,6 +256,9 @@ func TestHandlers_InvalidNumericConfiguration(t *testing.T) {
 		`{"url":"https://example.com","max_pages":0}`,
 		`{"url":"https://example.com","max_depth":-2}`,
 		`{"url":"https://example.com","timeout_seconds":0}`,
+		`{"url":"https://example.com","domain_delay_ms":-1}`,
+		`{"url":"https://example.com","domain_delay_ms":9223372036854775807}`,
+		`{"url":"https://example.com","max_retries":-1}`,
 	}
 
 	for _, body := range badCases {
@@ -1125,6 +1128,185 @@ func TestHandlers_RobotsComplianceAndStats(t *testing.T) {
 		}
 		if typeErrResp.Error.Code != "INVALID_JSON" {
 			t.Errorf("expected error code INVALID_JSON for non-bool respect_robots, got %q", typeErrResp.Error.Code)
+		}
+	})
+}
+
+func TestHandlers_RateLimitRetryDTOsAndFilter(t *testing.T) {
+	t.Run("DefaultsAndZeroSerialization", func(t *testing.T) {
+		ts := createTestHTTPSite()
+		defer ts.Close()
+
+		svc, handler, _ := setupTestHandler(t)
+
+		// Idle status explicitly serializes default domain_delay_ms:500 and max_retries:3
+		idleReq := httptest.NewRequest(http.MethodGet, "/api/crawl/status", nil)
+		idleRec := httptest.NewRecorder()
+		handler.ServeHTTP(idleRec, idleReq)
+		if idleRec.Code != http.StatusOK {
+			t.Fatalf("idle GET /api/crawl/status expected 200, got %d", idleRec.Code)
+		}
+		idleBody := idleRec.Body.String()
+		if !strings.Contains(idleBody, `"domain_delay_ms":500`) || !strings.Contains(idleBody, `"max_retries":3`) {
+			t.Errorf("expected idle status JSON to contain domain_delay_ms:500 and max_retries:3, got: %s", idleBody)
+		}
+
+		// Start with explicit 0 values and verify they are not dropped by omitempty
+		startBody := `{"url":"` + ts.URL + `/","workers":1,"max_pages":5,"domain_delay_ms":0,"max_retries":0,"pause_on_start":true}`
+		req := httptest.NewRequest(http.MethodPost, "/api/crawl/start", strings.NewReader(startBody))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 Accepted, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"domain_delay_ms":0`) || !strings.Contains(rec.Body.String(), `"max_retries":0`) {
+			t.Errorf("expected start response to serialize explicit 0 values, got: %s", rec.Body.String())
+		}
+
+		statusReq := httptest.NewRequest(http.MethodGet, "/api/crawl/status", nil)
+		statusRec := httptest.NewRecorder()
+		handler.ServeHTTP(statusRec, statusReq)
+		if statusRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/crawl/status expected 200, got %d", statusRec.Code)
+		}
+		if !strings.Contains(statusRec.Body.String(), `"domain_delay_ms":0`) || !strings.Contains(statusRec.Body.String(), `"max_retries":0`) {
+			t.Errorf("expected status response to serialize explicit 0 values, got: %s", statusRec.Body.String())
+		}
+
+		_ = svc.StopCrawl()
+
+		// Client payload containing allow_local alongside domain_delay_ms:0 must be rejected with 400 INVALID_JSON
+		badBody := `{"url":"` + ts.URL + `/","domain_delay_ms":0,"allow_local":true}`
+		badReq := httptest.NewRequest(http.MethodPost, "/api/crawl/start", strings.NewReader(badBody))
+		badReq.Header.Set("Content-Type", "application/json")
+		badRec := httptest.NewRecorder()
+		handler.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for allow_local, got %d: %s", badRec.Code, badRec.Body.String())
+		}
+		var errResp APIErrorResponse
+		if err := json.Unmarshal(badRec.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("failed decoding error response: %v", err)
+		}
+		if errResp.Error.Code != "INVALID_JSON" {
+			t.Errorf("expected error code INVALID_JSON, got %q", errResp.Error.Code)
+		}
+	})
+
+	t.Run("RetryingStatsFilterAndURLMetadata", func(t *testing.T) {
+		var slowHits atomic.Int64
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/":
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = fmt.Fprint(w, `<html><body><a href="/slow-retry">Slow Retry</a></body></html>`)
+			case "/slow-retry":
+				if slowHits.Add(1) == 1 {
+					w.Header().Set("Retry-After", "5")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = fmt.Fprint(w, "rate limited")
+					return
+				}
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = fmt.Fprint(w, `<html><body>Recovered</body></html>`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		_, handler, _ := setupTestHandler(t)
+
+		startBody := `{"url":"` + ts.URL + `/","workers":1,"max_pages":10,"domain_delay_ms":0,"max_retries":2}`
+		req := httptest.NewRequest(http.MethodPost, "/api/crawl/start", strings.NewReader(startBody))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 Accepted, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		// Poll GET /api/crawl/stats until retrying >= 1
+		var statsResp struct {
+			Success bool                  `json:"success"`
+			Data    CrawlStatsResponseDTO `json:"data"`
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		retryingObserved := false
+		for time.Now().Before(deadline) {
+			statsReq := httptest.NewRequest(http.MethodGet, "/api/crawl/stats", nil)
+			statsRec := httptest.NewRecorder()
+			handler.ServeHTTP(statsRec, statsReq)
+			if statsRec.Code == http.StatusOK {
+				if err := json.Unmarshal(statsRec.Body.Bytes(), &statsResp); err == nil && statsResp.Data.Retrying >= 1 {
+					if !strings.Contains(statsRec.Body.String(), `"retrying":1`) {
+						t.Errorf("expected stats JSON to contain \"retrying\":1, got: %s", statsRec.Body.String())
+					}
+					retryingObserved = true
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !retryingObserved {
+			t.Fatalf("timed out waiting for GET /api/crawl/stats retrying >= 1 (last: %+v)", statsResp.Data)
+		}
+
+		// GET /api/urls?status=retrying returns retrying items with retry_count and next_retry_at
+		listReq := httptest.NewRequest(http.MethodGet, "/api/urls?status=retrying", nil)
+		listRec := httptest.NewRecorder()
+		handler.ServeHTTP(listRec, listReq)
+		if listRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/urls?status=retrying expected 200, got %d: %s", listRec.Code, listRec.Body.String())
+		}
+		var listResp struct {
+			Success bool               `json:"success"`
+			Data    URLListResponseDTO `json:"data"`
+		}
+		if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+			t.Fatalf("failed decoding URL list response: %v", err)
+		}
+		if len(listResp.Data.Items) != 1 {
+			t.Fatalf("expected 1 retrying URL item, got %d (%s)", len(listResp.Data.Items), listRec.Body.String())
+		}
+		retryingItem := listResp.Data.Items[0]
+		if retryingItem.Status != "retrying" || retryingItem.RetryCount != 1 || retryingItem.NextRetryAt == nil || retryingItem.NextRetryAt.IsZero() {
+			t.Errorf("unexpected retrying item in /api/urls: %+v", retryingItem)
+		}
+
+		// GET /api/urls/{id} returns retry_count and next_retry_at
+		detailReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/urls/%d", retryingItem.Sequence), nil)
+		detailRec := httptest.NewRecorder()
+		handler.ServeHTTP(detailRec, detailReq)
+		if detailRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/urls/%d expected 200, got %d: %s", retryingItem.Sequence, detailRec.Code, detailRec.Body.String())
+		}
+		var detailResp struct {
+			Success bool               `json:"success"`
+			Data    URLItemResponseDTO `json:"data"`
+		}
+		if err := json.Unmarshal(detailRec.Body.Bytes(), &detailResp); err != nil {
+			t.Fatalf("failed decoding URL detail response: %v", err)
+		}
+		if detailResp.Data.RetryCount != 1 || detailResp.Data.NextRetryAt == nil || detailResp.Data.NextRetryAt.IsZero() {
+			t.Errorf("unexpected retrying item in /api/urls/{id}: %+v", detailResp.Data)
+		}
+
+		// Invalid status error message lists all 5 statuses including retrying
+		badStatusReq := httptest.NewRequest(http.MethodGet, "/api/urls?status=unknown", nil)
+		badStatusRec := httptest.NewRecorder()
+		handler.ServeHTTP(badStatusRec, badStatusReq)
+		if badStatusRec.Code != http.StatusBadRequest || !strings.Contains(badStatusRec.Body.String(), "pending, retrying, in_progress, completed, failed") {
+			t.Errorf("expected 400 listing all 5 statuses, got code=%d body=%s", badStatusRec.Code, badStatusRec.Body.String())
+		}
+
+		// Stop cleanly via POST /api/crawl/stop
+		stopReq := httptest.NewRequest(http.MethodPost, "/api/crawl/stop", nil)
+		stopRec := httptest.NewRecorder()
+		handler.ServeHTTP(stopRec, stopReq)
+		if stopRec.Code != http.StatusOK {
+			t.Fatalf("POST /api/crawl/stop expected 200, got %d: %s", stopRec.Code, stopRec.Body.String())
 		}
 	})
 }

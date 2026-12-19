@@ -17,6 +17,8 @@ class DashboardController {
         worker_count: 0,
         max_pages: 0,
         max_depth: 0,
+        domain_delay_ms: 500,
+        max_retries: 3,
         cumulative_elapsed_ms: 0,
         is_resumed: false,
         is_paused: false
@@ -24,6 +26,7 @@ class DashboardController {
       stats: {
         total_discovered: 0,
         pending: 0,
+        retrying: 0,
         in_progress: 0,
         completed: 0,
         failed: 0
@@ -90,6 +93,7 @@ class DashboardController {
       statCompleted: document.getElementById('stat-completed-count'),
       statCompletedPct: document.getElementById('stat-completed-pct'),
       statPending: document.getElementById('stat-pending-count'),
+      statRetrying: document.getElementById('stat-retrying-count'),
       statFailed: document.getElementById('stat-failed-count'),
       statCrawling: document.getElementById('stat-crawling-count'),
       statSpeed: document.getElementById('stat-crawl-speed'),
@@ -103,6 +107,8 @@ class DashboardController {
       sessionMaxDepth: document.getElementById('detail-max-depth'),
       sessionWorkers: document.getElementById('detail-worker-count'),
       sessionDomainPolicy: document.getElementById('detail-domain-policy'),
+      sessionDomainDelay: document.getElementById('detail-domain-delay'),
+      sessionMaxRetries: document.getElementById('detail-max-retries'),
 
       // Worker Pool Monitor
       workerCountBadge: document.getElementById('worker-count-badge'),
@@ -135,13 +141,14 @@ class DashboardController {
     this.state.chartInstance = new Chart(ctx, {
       type: 'doughnut',
       data: {
-        labels: ['Completed', 'Crawling', 'Pending', 'Failed'],
+        labels: ['Completed', 'Crawling', 'Pending', 'Retrying', 'Failed'],
         datasets: [{
-          data: [0, 0, 0, 0],
+          data: [0, 0, 0, 0, 0],
           backgroundColor: [
             '#4cc38a', // Completed
             '#6e9df5', // In Progress
             '#e5a02c', // Pending
+            '#c084fc', // Retrying
             '#e5484d'  // Failed
           ],
           borderColor: '#19191b',
@@ -299,7 +306,7 @@ class DashboardController {
         }
       } else {
         // Reset when IDLE
-        this.state.stats = { total_discovered: 0, pending: 0, in_progress: 0, completed: 0, failed: 0 };
+        this.state.stats = { total_discovered: 0, pending: 0, retrying: 0, in_progress: 0, completed: 0, failed: 0 };
         this.state.workers = [];
         this.state.urlList = { total: 0, filtered: 0, limit: 20, offset: 0, items: [] };
       }
@@ -429,7 +436,7 @@ class DashboardController {
   }
 
   /**
-   * Update the 5 primary Stat Cards and secondary metrics.
+   * Update the 6 primary Stat Cards and secondary metrics.
    * @private
    */
   _renderStatCards() {
@@ -438,6 +445,7 @@ class DashboardController {
     if (this.dom.statDiscovered) this.dom.statDiscovered.textContent = Components.formatNumber(stats.total_discovered);
     if (this.dom.statCompleted) this.dom.statCompleted.textContent = Components.formatNumber(stats.completed);
     if (this.dom.statPending) this.dom.statPending.textContent = Components.formatNumber(stats.pending);
+    if (this.dom.statRetrying) this.dom.statRetrying.textContent = Components.formatNumber(stats.retrying || 0);
     if (this.dom.statFailed) this.dom.statFailed.textContent = Components.formatNumber(stats.failed);
     if (this.dom.statCrawling) this.dom.statCrawling.textContent = Components.formatNumber(stats.in_progress);
 
@@ -506,6 +514,17 @@ class DashboardController {
         ? (status.same_domain === false ? 'Cross-domain allowed' : 'Same domain only')
         : '--';
     }
+    if (this.dom.sessionDomainDelay) {
+      const delayMs = status.domain_delay_ms ?? 500;
+      this.dom.sessionDomainDelay.textContent = status.session_id
+        ? (delayMs === 0 ? 'Unthrottled (0 ms)' : `${delayMs} ms`)
+        : '--';
+    }
+    if (this.dom.sessionMaxRetries) {
+      this.dom.sessionMaxRetries.textContent = status.session_id
+        ? String(status.max_retries ?? 3)
+        : '--';
+    }
   }
 
   /**
@@ -523,12 +542,14 @@ class DashboardController {
         stats.completed,
         stats.in_progress,
         stats.pending,
+        stats.retrying || 0,
         stats.failed
       ];
       this.state.chartInstance.data.datasets[0].backgroundColor = [
         '#4cc38a',
         '#6e9df5',
         '#e5a02c',
+        '#c084fc',
         '#e5484d'
       ];
     } else {

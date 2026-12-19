@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"sync"
@@ -63,16 +64,42 @@ type Config struct {
 	CheckpointInterval time.Duration
 	SameDomainOnly     bool
 	AllowLocal         bool
-	RespectRobots      *bool         // Defaults to true when nil (RFC 9309 robots.txt compliance)
-	SessionID          string        // Preserves session ID across recovery
-	CumulativeElapsed  time.Duration // Cumulative elapsed runtime from previous sessions
-	InitialSequence    int64         // Checkpoint sequence to resume monotonically from
-	IsResumed          bool          // Indicates this is a resumed crawl session
+	RespectRobots      *bool          // Defaults to true when nil (RFC 9309 robots.txt compliance)
+	DomainDelay        *time.Duration // Minimum per-domain request spacing (defaults to 500ms when nil; 0 disables pacing)
+	MaxRetries         *int           // Maximum automatic retry attempts per URL (defaults to 3 when nil; 0 disables retries)
+	SessionID          string         // Preserves session ID across recovery
+	CumulativeElapsed  time.Duration  // Cumulative elapsed runtime from previous sessions
+	InitialSequence    int64          // Checkpoint sequence to resume monotonically from
+	IsResumed          bool           // Indicates this is a resumed crawl session
 }
 
 // EffectiveRespectRobots reports whether robots.txt enforcement is enabled (default true when nil).
 func (cfg Config) EffectiveRespectRobots() bool {
 	return cfg.RespectRobots == nil || *cfg.RespectRobots
+}
+
+// EffectiveDomainDelay returns the configured per-domain pacing delay,
+// defaulting to DefaultDomainDelay (500ms) when nil and clamping negative values to 0.
+func (cfg Config) EffectiveDomainDelay() time.Duration {
+	if cfg.DomainDelay == nil {
+		return DefaultDomainDelay
+	}
+	if *cfg.DomainDelay < 0 {
+		return 0
+	}
+	return *cfg.DomainDelay
+}
+
+// EffectiveMaxRetries returns the configured automatic retry budget,
+// defaulting to DefaultMaxRetries (3) when nil and clamping negative values to 0.
+func (cfg Config) EffectiveMaxRetries() int {
+	if cfg.MaxRetries == nil {
+		return DefaultMaxRetries
+	}
+	if *cfg.MaxRetries < 0 {
+		return 0
+	}
+	return *cfg.MaxRetries
 }
 
 // Controller coordinates the crawling session, acts as the single scheduler,
@@ -233,12 +260,13 @@ func (c *Controller) Run(parentCtx context.Context) error {
 		}
 	}()
 
-	// 1. Initialize pendingJobs queue
+	// 1. Initialize HostFrontier scheduler
 	// OS CONCEPT - STATE RECONSTRUCTION & RESUME:
-	// In a fresh crawl, the seed URL is scheduled into URLManager and added to pendingJobs.
-	// In a recovered session, pendingJobs is reconstructed strictly from URLManager's pending items,
-	// ordered deterministically by discovery sequence.
-	var pendingJobs []Job
+	// In a fresh crawl, the seed URL is scheduled into URLManager and enqueued into HostFrontier.
+	// In a recovered session, HostFrontier is reconstructed from both pending and retrying items
+	// in URLManager, preserving RetryCount and future NextRetryAt backoff windows.
+	frontier := NewHostFrontier(c.config.EffectiveDomainDelay(), c.config.EffectiveRespectRobots(), min(c.config.WorkerCount, 3))
+	nowInit := time.Now()
 
 	if !c.isResumed {
 		sched, normStartURL, err := c.urlManager.TrySchedule(c.config.StartURL, 0)
@@ -246,19 +274,31 @@ func (c *Controller) Run(parentCtx context.Context) error {
 			return fmt.Errorf("failed to schedule seed URL: %w", err)
 		}
 		if sched {
-			pendingJobs = append(pendingJobs, Job{URL: normStartURL, Depth: 0})
+			frontier.Enqueue(Job{URL: normStartURL, Depth: 0}, nowInit)
 		}
 	} else {
-		pendingItems := c.urlManager.GetPendingItems()
-		for _, item := range pendingItems {
-			pendingJobs = append(pendingJobs, Job{
-				URL:   item.Normalized,
-				Depth: item.Depth,
-			})
+		for _, item := range c.urlManager.GetPendingItems() {
+			frontier.Enqueue(Job{
+				URL:        item.Normalized,
+				Depth:      item.Depth,
+				RetryCount: item.RetryCount,
+			}, nowInit)
+		}
+		for _, item := range c.urlManager.GetRetryingItems() {
+			job := Job{
+				URL:        item.Normalized,
+				Depth:      item.Depth,
+				RetryCount: item.RetryCount,
+			}
+			if item.NextRetryAt != nil && item.NextRetryAt.After(nowInit) {
+				frontier.ScheduleRetry(job, *item.NextRetryAt, nowInit)
+			} else {
+				frontier.Enqueue(job, nowInit)
+			}
 		}
 
-		if len(pendingJobs) == 0 {
-			log.Println("[Controller] Session is already complete; no pending tasks remaining.")
+		if frontier.Len() == 0 {
+			log.Println("[Controller] Session is already complete; no pending or retrying tasks remaining.")
 			return nil
 		}
 	}
@@ -273,7 +313,7 @@ func (c *Controller) Run(parentCtx context.Context) error {
 	// 3. Start worker pool
 	c.workerPool.Start(ctx, jobsChan, resultsChan, &c.wg)
 
-	// 4. Setup periodic checkpoint ticker
+	// 4. Setup periodic checkpoint ticker and single-owner politeness timer (Go 1.23+ Stop/Reset safety)
 	var checkpointChan <-chan time.Time
 	if c.config.CheckpointInterval > 0 {
 		ticker := time.NewTicker(c.config.CheckpointInterval)
@@ -281,28 +321,66 @@ func (c *Controller) Run(parentCtx context.Context) error {
 		checkpointChan = ticker.C
 	}
 
+	politenessTimer := time.NewTimer(time.Hour)
+	politenessTimer.Stop()
+	defer politenessTimer.Stop()
+
 	inFlight := 0
 	paused := isInitiallyPaused
+	var pausedAt time.Time
+	if paused {
+		pausedAt = time.Now()
+	}
+
+	shiftPausedTimers := func(now time.Time) {
+		if pausedAt.IsZero() {
+			return
+		}
+		delta := now.Sub(pausedAt)
+		if delta > 0 {
+			frontier.ShiftBackoffs(delta, now)
+			c.urlManager.ShiftRetryingNextRetryAt(delta)
+		}
+		pausedAt = now
+	}
 
 	// 6. Main Event Loop
 	for {
 		// Check completion condition:
-		// Both the internal queue must be empty AND no jobs may be in-flight.
-		// OS CONCEPT: A paused crawler with pending work does NOT terminate because len(pendingJobs) > 0.
-		// Crawl terminates only when genuinely completed with zero pending and zero in-flight tasks.
-		if len(pendingJobs) == 0 && inFlight == 0 {
+		// Both the frontier queue must be empty AND no jobs may be in-flight.
+		// OS CONCEPT: A paused crawler with pending/retrying work does NOT terminate because frontier.Len() > 0.
+		// Crawl terminates only when genuinely completed with zero queued and zero in-flight tasks.
+		if frontier.Len() == 0 && inFlight == 0 {
 			break
 		}
 
-		// Dynamically enable/disable sending into jobsChan in the select statement.
-		// If paused, sendChan is nil (disabling dispatch).
-		// If running and pendingJobs has items, sendChan is jobsChan.
-		// If running and pendingJobs is empty, sendChan is nil.
+		// Dynamically enable/disable sending into jobsChan and timer wakeups in the select statement.
 		var sendChan chan Job
+		var timerChan <-chan time.Time
 		var nextJob Job
-		if !paused && len(pendingJobs) > 0 {
-			sendChan = jobsChan
-			nextJob = pendingJobs[0]
+		var nextHost string
+		var fromRetry bool
+
+		if !paused {
+			now := time.Now()
+			var ok bool
+			var wakeAt time.Time
+			nextJob, nextHost, fromRetry, ok, wakeAt = frontier.PeekReady(now)
+			if ok {
+				politenessTimer.Stop()
+				sendChan = jobsChan
+			} else if !wakeAt.IsZero() {
+				waitDur := wakeAt.Sub(now)
+				if waitDur < time.Millisecond {
+					waitDur = time.Millisecond
+				}
+				politenessTimer.Reset(waitDur)
+				timerChan = politenessTimer.C
+			} else {
+				politenessTimer.Stop()
+			}
+		} else {
+			politenessTimer.Stop()
 		}
 
 		select {
@@ -314,6 +392,12 @@ func (c *Controller) Run(parentCtx context.Context) error {
 			close(jobsChan)
 			c.wg.Wait()
 
+			// Shift pre-existing paused timers once BEFORE draining resultsChan so
+			// newly drained retry records are never double-shifted.
+			if paused {
+				shiftPausedTimers(time.Now())
+			}
+
 			// OS CONCEPT - SHUTDOWN RESULT DRAINING:
 			// Workers may have finished downloading and saving pages, sending CrawlResult
 			// into the buffered resultsChan right before terminating.
@@ -323,7 +407,7 @@ func (c *Controller) Run(parentCtx context.Context) error {
 				select {
 				case res := <-resultsChan:
 					inFlight--
-					c.handleCrawlResult(res, &pendingJobs, false)
+					c.handleCrawlResult(res, frontier, false)
 				default:
 					goto Drained
 				}
@@ -334,11 +418,13 @@ func (c *Controller) Run(parentCtx context.Context) error {
 
 		case req := <-c.controlChan:
 			// OS CONCEPT - RUNTIME CONTROL COMMAND MULTIPLEXING:
-			// Handle Pause and Resume requests sequentially within the single-owner scheduler loop.
+			// Handle Pause, Resume, Stop, and Checkpoint requests sequentially within the single-owner scheduler loop.
 			switch req.cmd {
 			case cmdPause:
 				if !paused {
 					paused = true
+					pausedAt = time.Now()
+					politenessTimer.Stop()
 					c.stateMu.Lock()
 					c.state = StatePaused
 					c.stateMu.Unlock()
@@ -348,7 +434,9 @@ func (c *Controller) Run(parentCtx context.Context) error {
 
 			case cmdResume:
 				if paused {
+					shiftPausedTimers(time.Now())
 					paused = false
+					pausedAt = time.Time{}
 					c.stateMu.Lock()
 					c.state = StateRunning
 					c.stateMu.Unlock()
@@ -363,6 +451,9 @@ func (c *Controller) Run(parentCtx context.Context) error {
 				cancel()
 
 			case cmdCheckpoint:
+				if paused {
+					shiftPausedTimers(time.Now())
+				}
 				cp, err := c.doSaveCheckpoint("manual")
 				if req.checkpointChan != nil {
 					req.checkpointChan <- checkpointResult{cp: cp, err: err}
@@ -370,8 +461,8 @@ func (c *Controller) Run(parentCtx context.Context) error {
 			}
 
 		case sendChan <- nextJob:
-			// Dispatched job into worker channel
-			pendingJobs = pendingJobs[1:]
+			// Dispatched job into worker channel; commit token consumption and sub-queue pop.
+			frontier.ConfirmDispatched(nextHost, fromRetry, time.Now())
 			inFlight++
 
 			// Mark URL as in_progress immediately upon dispatch into the channel.
@@ -385,12 +476,21 @@ func (c *Controller) Run(parentCtx context.Context) error {
 			// Worker returned a result for a completed or failed job.
 			// Note: Even while paused, results from already-dispatched workers continue to be processed.
 			inFlight--
-			c.handleCrawlResult(res, &pendingJobs, true)
+			if paused {
+				shiftPausedTimers(time.Now())
+			}
+			c.handleCrawlResult(res, frontier, true)
+
+		case <-timerChan:
+			// Politeness timer expired; loop top will re-evaluate frontier.PeekReady(time.Now()).
 
 		case <-checkpointChan:
 			// OS CONCEPT - CONSISTENT SNAPSHOT BOUNDARY:
 			// Periodic checkpoint fires at the top of the event loop.
 			// Continues to function while paused, capturing any completed in-flight results.
+			if paused {
+				shiftPausedTimers(time.Now())
+			}
 			_ = c.saveCheckpoint("periodic")
 		}
 	}
@@ -406,7 +506,7 @@ func (c *Controller) Run(parentCtx context.Context) error {
 		select {
 		case res := <-resultsChan:
 			inFlight--
-			c.handleCrawlResult(res, &pendingJobs, false)
+			c.handleCrawlResult(res, frontier, false)
 		default:
 			goto Finished
 		}
@@ -515,29 +615,85 @@ func (c *Controller) closeDone() {
 }
 
 // handleCrawlResult applies the status transition for a finished worker job.
-// If allowNewPending is true, newly discovered links are queued into pendingJobs for worker dispatch.
-// If allowNewPending is false (e.g. during shutdown), newly discovered links are scheduled in the
-// URLManager as 'pending' so they appear in the checkpoint, but not queued for dispatch.
-func (c *Controller) handleCrawlResult(res CrawlResult, pendingJobs *[]Job, allowNewPending bool) {
+// If allowNewPending is true, newly discovered links and retry jobs are queued into HostFrontier.
+// If allowNewPending is false (e.g. during shutdown), newly discovered links and retrying URLs are
+// recorded in URLManager for checkpoint durability without queuing dispatch jobs.
+func (c *Controller) handleCrawlResult(res CrawlResult, frontier *HostFrontier, allowNewPending bool) {
+	now := time.Now()
+	hostKey := normalizeHostKey(res.URL)
+
 	if res.Error != nil {
 		if IsInterruptedError(res.Error) {
 			// Interrupted job: Do NOT mark failed; preserve in_progress status for recovery
 			log.Printf("[Controller INFO] URL processing interrupted for %s: %v", res.URL, res.Error)
-		} else {
-			if err := c.urlManager.MarkFailed(res.URL, res.StatusCode, res.Error); err != nil {
-				log.Printf("[Controller WARN] failed transitioning %s to failed: %v", res.URL, err)
-			}
-		}
-	} else {
-		// Rule 1: Mark completed only when HTML was successfully saved to disk.
-		// Record size, duration, and saved file path metadata.
-		if err := c.urlManager.MarkCompletedWithMetadata(res.URL, res.StatusCode, res.Size, res.Duration, res.SavedPath); err != nil {
-			log.Printf("[Controller WARN] failed transitioning %s to completed: %v", res.URL, err)
+			return
 		}
 
-		// Discover and schedule new links
-		c.scheduleDiscoveredLinks(pendingJobs, res.DiscoveredLinks, res.Depth+1, allowNewPending)
+		if c.config.EffectiveRespectRobots() && res.CrawlDelay > 0 && frontier != nil {
+			frontier.ObserveCrawlDelay(hostKey, res.CrawlDelay, now)
+		}
+
+		policy := DefaultBackoffPolicy()
+		maxRetries := c.config.EffectiveMaxRetries()
+
+		if res.HasRetryAfter && policy.ExceedsMax(res.RetryAfter) {
+			failErr := fmt.Errorf("%w: Retry-After %v exceeds max backoff %v", res.Error, res.RetryAfter, policy.Max)
+			if err := c.urlManager.MarkFailed(res.URL, res.StatusCode, failErr); err != nil {
+				log.Printf("[Controller WARN] failed transitioning %s to failed: %v", res.URL, err)
+			}
+			return
+		}
+
+		if res.Retryable && res.RetryCount < maxRetries {
+			nextCount := res.RetryCount + 1
+			var delay time.Duration
+			if res.HasRetryAfter {
+				delay = res.RetryAfter
+			} else {
+				delay = policy.FullJitter(res.RetryCount)
+			}
+			nextAt := now.Add(delay)
+			if err := c.urlManager.MarkRetrying(res.URL, res.StatusCode, res.Error, nextCount, nextAt); err != nil {
+				log.Printf("[Controller WARN] failed transitioning %s to retrying: %v", res.URL, err)
+			}
+			if allowNewPending && frontier != nil {
+				frontier.ScheduleRetry(Job{
+					URL:        res.URL,
+					Depth:      res.Depth,
+					RetryCount: nextCount,
+				}, nextAt, now)
+				if res.StatusCode == http.StatusTooManyRequests || res.HasRetryAfter {
+					frontier.SetHostCooldown(hostKey, nextAt, now)
+				}
+			}
+			return
+		}
+
+		if err := c.urlManager.MarkFailed(res.URL, res.StatusCode, res.Error); err != nil {
+			log.Printf("[Controller WARN] failed transitioning %s to failed: %v", res.URL, err)
+		}
+		if allowNewPending && frontier != nil && (res.StatusCode == http.StatusTooManyRequests || (res.HasRetryAfter && !policy.ExceedsMax(res.RetryAfter))) {
+			cooldown := res.RetryAfter
+			if !res.HasRetryAfter {
+				cooldown = policy.FullJitter(res.RetryCount)
+			}
+			frontier.SetHostCooldown(hostKey, now.Add(cooldown), now)
+		}
+		return
 	}
+
+	// Rule 1: Mark completed only when HTML was successfully saved to disk.
+	// Record size, duration, and saved file path metadata.
+	if err := c.urlManager.MarkCompletedWithMetadata(res.URL, res.StatusCode, res.Size, res.Duration, res.SavedPath); err != nil {
+		log.Printf("[Controller WARN] failed transitioning %s to completed: %v", res.URL, err)
+	}
+
+	if c.config.EffectiveRespectRobots() && res.CrawlDelay > 0 && frontier != nil {
+		frontier.ObserveCrawlDelay(hostKey, res.CrawlDelay, now)
+	}
+
+	// Discover and schedule new links
+	c.scheduleDiscoveredLinks(frontier, res.DiscoveredLinks, res.Depth+1, allowNewPending, now)
 }
 
 // saveCheckpoint captures a consistent snapshot of the URL Manager and commits it to disk.
@@ -551,6 +707,8 @@ func (c *Controller) doSaveCheckpoint(reason string) (*state.Checkpoint, error) 
 	snap := c.urlManager.Snapshot()
 
 	respectRobots := c.config.EffectiveRespectRobots()
+	domainDelayMs := c.config.EffectiveDomainDelay().Milliseconds()
+	maxRetries := c.config.EffectiveMaxRetries()
 	checkpointCfg := state.CheckpointConfig{
 		StartURL:       c.config.StartURL,
 		WorkerCount:    c.config.WorkerCount,
@@ -559,6 +717,8 @@ func (c *Controller) doSaveCheckpoint(reason string) (*state.Checkpoint, error) 
 		RequestTimeout: c.config.RequestTimeout.String(),
 		SameDomainOnly: c.config.SameDomainOnly,
 		RespectRobots:  &respectRobots,
+		DomainDelayMs:  &domainDelayMs,
+		MaxRetries:     &maxRetries,
 		StorageDir:     c.config.StorageDir,
 	}
 
@@ -570,8 +730,8 @@ func (c *Controller) doSaveCheckpoint(reason string) (*state.Checkpoint, error) 
 		return nil, err
 	}
 
-	log.Printf("[Checkpoint] Successfully saved %s checkpoint #%d (Discovered: %d, Completed: %d, Pending: %d, RobotsBlocked: %d)",
-		reason, cp.Sequence, snap.Stats.TotalDiscovered, snap.Stats.Completed, snap.Stats.Pending, snap.Stats.RobotsBlocked)
+	log.Printf("[Checkpoint] Successfully saved %s checkpoint #%d (Discovered: %d, Completed: %d, Pending: %d, Retrying: %d, RobotsBlocked: %d)",
+		reason, cp.Sequence, snap.Stats.TotalDiscovered, snap.Stats.Completed, snap.Stats.Pending, snap.Stats.Retrying, snap.Stats.RobotsBlocked)
 	return cp, nil
 }
 
@@ -611,7 +771,7 @@ func (c *Controller) CreateCheckpoint() (*state.Checkpoint, error) {
 
 // scheduleDiscoveredLinks filters and schedules newly extracted hyperlinks.
 // Only the Controller modifies the scheduling state; workers only return discovered URLs.
-func (c *Controller) scheduleDiscoveredLinks(pendingJobs *[]Job, links []string, nextDepth int, allowNewPending bool) {
+func (c *Controller) scheduleDiscoveredLinks(frontier *HostFrontier, links []string, nextDepth int, allowNewPending bool, now time.Time) {
 	// Respect max depth bound (MaxDepth < 0 disables depth limit; 0 limits to seed URL)
 	if c.config.MaxDepth >= 0 && nextDepth > c.config.MaxDepth {
 		return
@@ -628,11 +788,11 @@ func (c *Controller) scheduleDiscoveredLinks(pendingJobs *[]Job, links []string,
 
 		// Atomically attempt to schedule link
 		newlyScheduled, normURL, err := c.urlManager.TrySchedule(link, nextDepth)
-		if err == nil && newlyScheduled && allowNewPending && pendingJobs != nil {
-			*pendingJobs = append(*pendingJobs, Job{
+		if err == nil && newlyScheduled && allowNewPending && frontier != nil {
+			frontier.Enqueue(Job{
 				URL:   normURL,
 				Depth: nextDepth,
-			})
+			}, now)
 		}
 	}
 }

@@ -199,6 +199,15 @@
               <div class="stat-footer">Queued in controller</div>
             </div>
 
+            <div class="stat-card stat-card-retrying">
+              <div class="stat-card-header">
+                <span class="stat-label">Retrying</span>
+                <span class="stat-dot stat-dot-retrying" aria-hidden="true"></span>
+              </div>
+              <div class="stat-value" id="stat-retrying-count">0</div>
+              <div class="stat-footer">Waiting for retry backoff</div>
+            </div>
+
             <div class="stat-card stat-card-failed">
               <div class="stat-card-header">
                 <span class="stat-label">Failed</span>
@@ -290,6 +299,14 @@
                 <span class="detail-label">Domain policy</span>
                 <span class="detail-val" id="detail-domain-policy">--</span>
               </div>
+              <div class="detail-row">
+                <span class="detail-label">Domain delay</span>
+                <span class="detail-val" id="detail-domain-delay">--</span>
+              </div>
+              <div class="detail-row">
+                <span class="detail-label">Max retries</span>
+                <span class="detail-val" id="detail-max-retries">--</span>
+              </div>
             </div>
           </div>
 
@@ -332,6 +349,7 @@
               <option value="completed">Completed</option>
               <option value="in_progress">Crawling</option>
               <option value="pending">Pending</option>
+              <option value="retrying">Retrying</option>
               <option value="failed">Failed</option>
             </select>
 
@@ -495,6 +513,17 @@
             <div class="form-group">
               <label class="form-label" for="input-crawl-timeout">Request timeout (seconds)</label>
               <input type="number" class="form-control" id="input-crawl-timeout" min="1" value="10" required>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label" for="input-crawl-domain-delay">Domain delay (ms, 0 = unthrottled)</label>
+              <input type="number" class="form-control" id="input-crawl-domain-delay" min="0" value="500" required>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="input-crawl-max-retries">Max retries (0 = disabled)</label>
+              <input type="number" class="form-control" id="input-crawl-max-retries" min="0" value="3" required>
             </div>
           </div>
 

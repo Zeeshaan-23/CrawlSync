@@ -171,7 +171,7 @@ class CrawlSyncAPI {
 
   /**
    * GET /api/crawl/stats
-   * Aggregated URL counts (total, pending, in_progress, completed, failed).
+   * Aggregated URL counts (total, pending, retrying, in_progress, completed, failed).
    * Note: May return 404 NO_ACTIVE_CRAWL when idle.
    * @returns {Promise<CrawlStats|null>}
    */
@@ -209,7 +209,7 @@ class CrawlSyncAPI {
    * @param {Object} [params]
    * @param {number} [params.limit=20]
    * @param {number} [params.offset=0]
-   * @param {string} [params.status] 'pending' | 'in_progress' | 'completed' | 'failed'
+   * @param {string} [params.status] 'pending' | 'retrying' | 'in_progress' | 'completed' | 'failed'
    * @param {number} [params.depth]
    * @param {string} [params.sort] 'seq_asc' | 'seq_desc' | 'depth_asc' | 'depth_desc' | 'time_desc'
    * @returns {Promise<URLListResponse>}
@@ -254,6 +254,8 @@ class CrawlSyncAPI {
    * @param {number} [config.max_pages] >= 1
    * @param {number} [config.max_depth] >= 0 (0 = seed only) or -1 (unlimited)
    * @param {number} [config.timeout_seconds] >= 1
+   * @param {number} [config.domain_delay_ms] >= 0 (0 = unthrottled)
+   * @param {number} [config.max_retries] >= 0 (0 = retries disabled)
    * @param {boolean} [config.same_domain]
    * @param {boolean} [config.resume]
    * @param {boolean} [config.retry_failed]

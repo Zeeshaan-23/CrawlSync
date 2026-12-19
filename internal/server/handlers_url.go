@@ -13,6 +13,7 @@ import (
 var (
 	validStatuses = []string{
 		string(urlmanager.StatusPending),
+		string(urlmanager.StatusRetrying),
 		string(urlmanager.StatusInProgress),
 		string(urlmanager.StatusCompleted),
 		string(urlmanager.StatusFailed),
@@ -61,7 +62,7 @@ func (h *apiHandler) handleURLList(w http.ResponseWriter, r *http.Request) {
 	if statusStr := q.Get("status"); statusStr != "" {
 		statusLower := strings.ToLower(statusStr)
 		if !slices.Contains(validStatuses, statusLower) {
-			writeError(w, http.StatusBadRequest, "INVALID_QUERY_PARAMETER", "status must be one of: pending, in_progress, completed, failed")
+			writeError(w, http.StatusBadRequest, "INVALID_QUERY_PARAMETER", "status must be one of: pending, retrying, in_progress, completed, failed")
 			return
 		}
 		st := urlmanager.URLStatus(statusLower)
@@ -144,6 +145,8 @@ func toURLItemDTO(it urlmanager.URLItem) URLItemResponseDTO {
 		UpdatedAt:    it.UpdatedAt,
 		StatusCode:   it.StatusCode,
 		ErrorMessage: it.ErrorMessage,
+		RetryCount:   it.RetryCount,
+		NextRetryAt:  it.NextRetryAt,
 		Size:         it.Size,
 		DurationMs:   it.DurationMs,
 		SavedPath:    it.SavedPath,

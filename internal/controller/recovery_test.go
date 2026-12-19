@@ -604,3 +604,350 @@ func TestRecovery_CompatibleWithPauseResumeStop(t *testing.T) {
 	}
 }
 
+func TestRecovery_StatusRetryingPreservedAndResumed(t *testing.T) {
+	runCase := func(t *testing.T, name string, nextRetryOffset time.Duration, minWait, maxWait time.Duration) {
+		t.Helper()
+		tempDir := t.TempDir()
+		storageDir := filepath.Join(tempDir, "pages")
+		checkpointDir := filepath.Join(tempDir, "checkpoints")
+		if err := os.MkdirAll(storageDir, 0755); err != nil {
+			t.Fatalf("mkdir storageDir failed: %v", err)
+		}
+
+		var retryHits atomic.Int64
+		var mu sync.Mutex
+		var hitTime time.Time
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			if r.URL.Path == "/retrying" {
+				retryHits.Add(1)
+				mu.Lock()
+				hitTime = time.Now()
+				mu.Unlock()
+				_, _ = fmt.Fprint(w, `<html><body>Recovered retrying page</body></html>`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `<html><body>Root</body></html>`)
+		}))
+		defer ts.Close()
+
+		rootNorm, _ := urlmanager.NormalizeURL(ts.URL + "/")
+		retryNorm, _ := urlmanager.NormalizeURL(ts.URL + "/retrying")
+		rootSavedPath := filepath.Join(storageDir, "root.html")
+		if err := os.WriteFile(rootSavedPath, []byte("<html><body>Root</body></html>"), 0644); err != nil {
+			t.Fatalf("write root.html failed: %v", err)
+		}
+
+		nextRetryAt := time.Now().Add(nextRetryOffset).UTC()
+		now := time.Now().UTC()
+		records := []urlmanager.URLItem{
+			{
+				Sequence:     1,
+				URL:          rootNorm,
+				Normalized:   rootNorm,
+				Status:       urlmanager.StatusCompleted,
+				Depth:        0,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+				StatusCode:   200,
+				SavedPath:    rootSavedPath,
+			},
+			{
+				Sequence:     2,
+				URL:          retryNorm,
+				Normalized:   retryNorm,
+				Status:       urlmanager.StatusRetrying,
+				Depth:        1,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+				StatusCode:   503,
+				ErrorMessage: "retryable HTTP status 503",
+				RetryCount:   1,
+				NextRetryAt:  &nextRetryAt,
+			},
+		}
+
+		domainDelayMs := int64(0)
+		maxRetries := 3
+		respectRobots := false
+		cm := state.NewCheckpointManager(checkpointDir)
+		snap := urlmanager.Snapshot{
+			Stats: urlmanager.Stats{
+				TotalDiscovered: 2,
+				Completed:       1,
+				Retrying:        1,
+			},
+			URLs:         records,
+			LastSequence: 2,
+			CapturedAt:   now,
+		}
+		if _, err := cm.Save("sess_retrying_"+name, state.CheckpointConfig{
+			StartURL:       rootNorm,
+			WorkerCount:    2,
+			MaxPages:       10,
+			MaxDepth:       2,
+			RequestTimeout: "2s",
+			SameDomainOnly: true,
+			RespectRobots:  &respectRobots,
+			DomainDelayMs:  &domainDelayMs,
+			MaxRetries:     &maxRetries,
+			StorageDir:     storageDir,
+		}, snap, 0); err != nil {
+			t.Fatalf("save checkpoint failed: %v", err)
+		}
+
+		recoveredCP, err := state.LoadWithFallback(checkpointDir, state.RecoveryValidationOptions{
+			AllowLocal: true,
+			StorageDir: storageDir,
+		})
+		if err != nil {
+			t.Fatalf("LoadWithFallback failed: %v", err)
+		}
+
+		mgr := urlmanager.NewManager()
+		if err := mgr.Restore(recoveredCP.URLs, urlmanager.RestoreOptions{
+			StorageDir:  storageDir,
+			RetryFailed: false,
+		}); err != nil {
+			t.Fatalf("mgr.Restore failed: %v", err)
+		}
+
+		restoredItem, ok := mgr.GetStatus(retryNorm)
+		if !ok || restoredItem.Status != urlmanager.StatusRetrying || restoredItem.RetryCount != 1 {
+			t.Fatalf("restored item = %+v, want StatusRetrying with RetryCount=1", restoredItem)
+		}
+
+		var domainDelay time.Duration
+		if recoveredCP.Config.DomainDelayMs != nil {
+			domainDelay = time.Duration(*recoveredCP.Config.DomainDelayMs) * time.Millisecond
+		}
+
+		ctrl, err := NewController(Config{
+			StartURL:        recoveredCP.Config.StartURL,
+			WorkerCount:     recoveredCP.Config.WorkerCount,
+			MaxPages:        recoveredCP.Config.MaxPages,
+			MaxDepth:        recoveredCP.Config.MaxDepth,
+			RequestTimeout:  2 * time.Second,
+			StorageDir:      storageDir,
+			CheckpointDir:   checkpointDir,
+			SameDomainOnly:  recoveredCP.Config.SameDomainOnly,
+			AllowLocal:      true,
+			RespectRobots:   recoveredCP.Config.RespectRobots,
+			DomainDelay:     &domainDelay,
+			MaxRetries:      recoveredCP.Config.MaxRetries,
+			SessionID:       recoveredCP.SessionID,
+			InitialSequence: recoveredCP.Sequence,
+			IsResumed:       true,
+		}, mgr)
+		if err != nil {
+			t.Fatalf("NewController failed: %v", err)
+		}
+
+		runStart := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		if err := ctrl.Run(ctx); err != nil {
+			t.Fatalf("ctrl.Run failed: %v", err)
+		}
+
+		if got := retryHits.Load(); got != 1 {
+			t.Fatalf("expected /retrying to be fetched once on resume (no early exit), got %d", got)
+		}
+
+		mu.Lock()
+		waitElapsed := hitTime.Sub(runStart)
+		mu.Unlock()
+		if minWait > 0 && waitElapsed < minWait {
+			t.Errorf("resumed /retrying dispatched after %v, want >= %v", waitElapsed, minWait)
+		}
+		if maxWait > 0 && waitElapsed >= maxWait {
+			t.Errorf("resumed elapsed /retrying dispatched after %v, want < %v", waitElapsed, maxWait)
+		}
+
+		finalItem, ok := mgr.GetStatus(retryNorm)
+		if !ok || finalItem.Status != urlmanager.StatusCompleted || finalItem.ErrorMessage != "" || finalItem.RetryCount != 1 {
+			t.Errorf("final item = %+v, want StatusCompleted, empty ErrorMessage, RetryCount=1", finalItem)
+		}
+
+		stats := mgr.GetStats()
+		if stats.Completed != 2 || stats.Retrying != 0 || stats.Pending != 0 || stats.Failed != 0 {
+			t.Errorf("final stats = %+v, want Completed=2, Retrying=0, Pending=0, Failed=0", stats)
+		}
+
+		finalCP, err := state.Load(filepath.Join(checkpointDir, state.CheckpointFileName))
+		if err != nil {
+			t.Fatalf("failed loading final checkpoint: %v", err)
+		}
+		if finalCP.Config.DomainDelayMs == nil || *finalCP.Config.DomainDelayMs != 0 {
+			t.Errorf("final checkpoint DomainDelayMs = %v, want 0", finalCP.Config.DomainDelayMs)
+		}
+		if finalCP.Config.MaxRetries == nil || *finalCP.Config.MaxRetries != 3 {
+			t.Errorf("final checkpoint MaxRetries = %v, want 3", finalCP.Config.MaxRetries)
+		}
+	}
+
+	t.Run("FutureNextRetryAtWaitsRemaining", func(t *testing.T) {
+		runCase(t, "future", 800*time.Millisecond, 600*time.Millisecond, 0)
+	})
+
+	t.Run("ElapsedNextRetryAtDispatchesImmediately", func(t *testing.T) {
+		runCase(t, "elapsed", -5*time.Second, 0, 500*time.Millisecond)
+	})
+}
+
+func TestRecovery_RetryFailedResetsRetryCount(t *testing.T) {
+	tempDir := t.TempDir()
+	storageDir := filepath.Join(tempDir, "pages")
+	checkpointDir := filepath.Join(tempDir, "checkpoints")
+	if err := os.MkdirAll(storageDir, 0755); err != nil {
+		t.Fatalf("mkdir storageDir failed: %v", err)
+	}
+
+	var flakyHits atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.URL.Path == "/flaky" {
+			if flakyHits.Add(1) <= 2 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprint(w, "still flaky")
+				return
+			}
+			_, _ = fmt.Fprint(w, `<html><body>Recovered on 3rd attempt</body></html>`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `<html><body>Root</body></html>`)
+	}))
+	defer ts.Close()
+
+	rootNorm, _ := urlmanager.NormalizeURL(ts.URL + "/")
+	flakyNorm, _ := urlmanager.NormalizeURL(ts.URL + "/flaky")
+	rootSavedPath := filepath.Join(storageDir, "root.html")
+	if err := os.WriteFile(rootSavedPath, []byte("<html><body>Root</body></html>"), 0644); err != nil {
+		t.Fatalf("write root.html failed: %v", err)
+	}
+
+	now := time.Now().UTC()
+	staleRetry := now.Add(time.Minute)
+	records := []urlmanager.URLItem{
+		{
+			Sequence:     1,
+			URL:          rootNorm,
+			Normalized:   rootNorm,
+			Status:       urlmanager.StatusCompleted,
+			Depth:        0,
+			DiscoveredAt: now,
+			UpdatedAt:    now,
+			StatusCode:   200,
+			SavedPath:    rootSavedPath,
+		},
+		{
+			Sequence:     2,
+			URL:          flakyNorm,
+			Normalized:   flakyNorm,
+			Status:       urlmanager.StatusFailed,
+			Depth:        1,
+			DiscoveredAt: now,
+			UpdatedAt:    now,
+			StatusCode:   503,
+			ErrorMessage: "retryable HTTP status 503",
+			RetryCount:   3,
+			NextRetryAt:  &staleRetry,
+		},
+	}
+
+	domainDelayMs := int64(0)
+	maxRetries := 2
+	respectRobots := false
+	cm := state.NewCheckpointManager(checkpointDir)
+	snap := urlmanager.Snapshot{
+		Stats: urlmanager.Stats{
+			TotalDiscovered: 2,
+			Completed:       1,
+			Failed:          1,
+		},
+		URLs:         records,
+		LastSequence: 2,
+		CapturedAt:   now,
+	}
+	if _, err := cm.Save("sess_retry_failed", state.CheckpointConfig{
+		StartURL:       rootNorm,
+		WorkerCount:    1,
+		MaxPages:       10,
+		MaxDepth:       2,
+		RequestTimeout: "2s",
+		SameDomainOnly: true,
+		RespectRobots:  &respectRobots,
+		DomainDelayMs:  &domainDelayMs,
+		MaxRetries:     &maxRetries,
+		StorageDir:     storageDir,
+	}, snap, 0); err != nil {
+		t.Fatalf("save checkpoint failed: %v", err)
+	}
+
+	recoveredCP, err := state.LoadWithFallback(checkpointDir, state.RecoveryValidationOptions{
+		AllowLocal: true,
+		StorageDir: storageDir,
+	})
+	if err != nil {
+		t.Fatalf("LoadWithFallback failed: %v", err)
+	}
+
+	mgr := urlmanager.NewManager()
+	if err := mgr.Restore(recoveredCP.URLs, urlmanager.RestoreOptions{
+		StorageDir:  storageDir,
+		RetryFailed: true,
+	}); err != nil {
+		t.Fatalf("mgr.Restore failed: %v", err)
+	}
+
+	demotedItem, ok := mgr.GetStatus(flakyNorm)
+	if !ok || demotedItem.Status != urlmanager.StatusPending || demotedItem.RetryCount != 0 || demotedItem.NextRetryAt != nil || demotedItem.ErrorMessage != "" {
+		t.Fatalf("demoted item = %+v, want StatusPending, RetryCount=0, NextRetryAt=nil, empty ErrorMessage", demotedItem)
+	}
+
+	domainDelay := time.Duration(*recoveredCP.Config.DomainDelayMs) * time.Millisecond
+	ctrl, err := NewController(Config{
+		StartURL:        recoveredCP.Config.StartURL,
+		WorkerCount:     recoveredCP.Config.WorkerCount,
+		MaxPages:        recoveredCP.Config.MaxPages,
+		MaxDepth:        recoveredCP.Config.MaxDepth,
+		RequestTimeout:  2 * time.Second,
+		StorageDir:      storageDir,
+		CheckpointDir:   checkpointDir,
+		SameDomainOnly:  recoveredCP.Config.SameDomainOnly,
+		AllowLocal:      true,
+		RespectRobots:   recoveredCP.Config.RespectRobots,
+		DomainDelay:     &domainDelay,
+		MaxRetries:      recoveredCP.Config.MaxRetries,
+		SessionID:       recoveredCP.SessionID,
+		InitialSequence: recoveredCP.Sequence,
+		IsResumed:       true,
+	}, mgr)
+	if err != nil {
+		t.Fatalf("NewController failed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	if err := ctrl.Run(ctx); err != nil {
+		t.Fatalf("ctrl.Run failed: %v", err)
+	}
+
+	if got := flakyHits.Load(); got != 3 {
+		t.Errorf("expected 3 attempts (initial + 2 retries within MaxRetries=2), got %d", got)
+	}
+
+	finalItem, ok := mgr.GetStatus(flakyNorm)
+	if !ok || finalItem.Status != urlmanager.StatusCompleted || finalItem.RetryCount != 2 || finalItem.ErrorMessage != "" {
+		t.Errorf("final /flaky item = %+v, want StatusCompleted, RetryCount=2, empty ErrorMessage", finalItem)
+	}
+
+	stats := mgr.GetStats()
+	if stats.Completed != 2 || stats.Failed != 0 || stats.Retrying != 0 || stats.Pending != 0 {
+		t.Errorf("final stats = %+v, want Completed=2, Failed=0, Retrying=0, Pending=0", stats)
+	}
+}
+

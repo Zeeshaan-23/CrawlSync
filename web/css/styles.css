@@ -42,6 +42,9 @@
   --color-info: #6e9df5;
   --color-info-subtle: rgba(110, 157, 245, 0.12);
 
+  --color-retrying: #c084fc;
+  --color-retrying-subtle: rgba(192, 132, 252, 0.12);
+
   /* Neutral Floating Depth */
   --shadow-float: 0 8px 24px rgba(0, 0, 0, 0.45);
   --inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.10);
@@ -822,7 +825,7 @@ a:hover {
    ========================================================================== */
 .stats-grid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   gap: 16px;
 }
 
@@ -863,6 +866,7 @@ a:hover {
 .stat-dot-success { background-color: var(--color-success); }
 .stat-dot-warning { background-color: var(--color-warning); }
 .stat-dot-danger { background-color: var(--color-danger); }
+.stat-dot-retrying { background-color: var(--color-retrying); }
 .stat-dot-info { background-color: var(--color-info); }
 
 .stat-value {
@@ -1237,6 +1241,13 @@ a:hover {
   margin-top: 4px;
 }
 
+.url-retry-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-retrying);
+  margin-top: 4px;
+}
+
 .url-status-badge {
   display: inline-block;
   padding: 2px 8px;
@@ -1248,6 +1259,7 @@ a:hover {
 .badge-url-completed { background-color: var(--color-success-subtle); color: var(--color-success); }
 .badge-url-in-progress { background-color: var(--color-info-subtle); color: var(--color-info); }
 .badge-url-pending { background-color: var(--color-warning-subtle); color: var(--color-warning); }
+.badge-url-retrying { background-color: var(--color-retrying-subtle); color: var(--color-retrying); }
 .badge-url-failed { background-color: var(--color-danger-subtle); color: var(--color-danger); }
 
 .depth-badge {

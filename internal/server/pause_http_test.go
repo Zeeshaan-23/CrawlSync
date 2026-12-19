@@ -97,7 +97,8 @@ func TestServer_RuntimePause_DeterministicOverHTTP(t *testing.T) {
 		"workers": %d,
 		"max_pages": 10,
 		"max_depth": 2,
-		"same_domain": true
+		"same_domain": true,
+		"domain_delay_ms": 0
 	}`, targetServer.URL+"/", workerCount))
 
 	respStart, err := client.Post(apiBase+"/api/crawl/start", "application/json", startBody)

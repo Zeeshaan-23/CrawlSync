@@ -36,6 +36,8 @@ type StartCrawlRequestDTO struct {
 	TimeoutSeconds *int   `json:"timeout_seconds,omitempty"`
 	SameDomain     *bool  `json:"same_domain,omitempty"`
 	RespectRobots  *bool  `json:"respect_robots,omitempty"`
+	DomainDelayMs  *int64 `json:"domain_delay_ms,omitempty"`
+	MaxRetries     *int   `json:"max_retries,omitempty"`
 	Resume         *bool  `json:"resume,omitempty"`
 	RetryFailed    *bool  `json:"retry_failed,omitempty"`
 	PauseOnStart   *bool  `json:"pause_on_start,omitempty"`
@@ -53,6 +55,8 @@ type CrawlStatusResponseDTO struct {
 	MaxDepth          int    `json:"max_depth"`
 	SameDomain        bool   `json:"same_domain"`
 	RespectRobots     bool   `json:"respect_robots"`
+	DomainDelayMs     int64  `json:"domain_delay_ms"`
+	MaxRetries        int    `json:"max_retries"`
 	CumulativeElapsed int64  `json:"cumulative_elapsed_ms"`
 	IsResumed         bool   `json:"is_resumed"`
 	IsPaused          bool   `json:"is_paused"`
@@ -64,6 +68,7 @@ type CrawlStatsResponseDTO struct {
 	TotalDiscovered int `json:"total_discovered"`
 	Pending         int `json:"pending"`
 	InProgress      int `json:"in_progress"`
+	Retrying        int `json:"retrying"`
 	Completed       int `json:"completed"`
 	Failed          int `json:"failed"`
 	RobotsBlocked   int `json:"robots_blocked"`
@@ -79,6 +84,8 @@ type CrawlSessionResponseDTO struct {
 	MaxDepth           int    `json:"max_depth"`
 	SameDomain         bool   `json:"same_domain"`
 	RespectRobots      bool   `json:"respect_robots"`
+	DomainDelayMs      int64  `json:"domain_delay_ms"`
+	MaxRetries         int    `json:"max_retries"`
 	StorageDir         string `json:"storage_dir"`
 	CheckpointDir      string `json:"checkpoint_dir"`
 	CheckpointInterval string `json:"checkpoint_interval"`
@@ -102,18 +109,20 @@ type CheckpointResponseDTO struct {
 
 // URLItemResponseDTO represents safe metadata for an individual URL.
 type URLItemResponseDTO struct {
-	Sequence     int64     `json:"sequence"`
-	URL          string    `json:"url"`
-	Normalized   string    `json:"normalized"`
-	Status       string    `json:"status"`
-	Depth        int       `json:"depth"`
-	DiscoveredAt time.Time `json:"discovered_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
-	StatusCode   int       `json:"status_code,omitempty"`
-	ErrorMessage string    `json:"error_message,omitempty"`
-	Size         int64     `json:"size,omitempty"`
-	DurationMs   int64     `json:"duration_ms,omitempty"`
-	SavedPath    string    `json:"saved_path,omitempty"`
+	Sequence     int64      `json:"sequence"`
+	URL          string     `json:"url"`
+	Normalized   string     `json:"normalized"`
+	Status       string     `json:"status"`
+	Depth        int        `json:"depth"`
+	DiscoveredAt time.Time  `json:"discovered_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+	StatusCode   int        `json:"status_code,omitempty"`
+	ErrorMessage string     `json:"error_message,omitempty"`
+	RetryCount   int        `json:"retry_count,omitempty"`
+	NextRetryAt  *time.Time `json:"next_retry_at,omitempty"`
+	Size         int64      `json:"size,omitempty"`
+	DurationMs   int64      `json:"duration_ms,omitempty"`
+	SavedPath    string     `json:"saved_path,omitempty"`
 }
 
 // URLListResponseDTO represents a paginated and filtered list of URLs.

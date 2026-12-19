@@ -17,6 +17,7 @@ type URLStatus string
 const (
 	StatusPending    URLStatus = "pending"
 	StatusInProgress URLStatus = "in_progress"
+	StatusRetrying   URLStatus = "retrying"
 	StatusCompleted  URLStatus = "completed"
 	StatusFailed     URLStatus = "failed"
 
@@ -30,18 +31,20 @@ const (
 // Sequence provides a deterministic, monotonically increasing index reflecting
 // exact discovery order, compensating for non-deterministic map iteration in Go.
 type URLItem struct {
-	Sequence     int64     `json:"sequence"`
-	URL          string    `json:"url"`
-	Normalized   string    `json:"normalized"`
-	Status       URLStatus `json:"status"`
-	Depth        int       `json:"depth"`
-	DiscoveredAt time.Time `json:"discovered_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
-	StatusCode   int       `json:"status_code,omitempty"`
-	ErrorMessage string    `json:"error_message,omitempty"`
-	Size         int64     `json:"size,omitempty"`
-	DurationMs   int64     `json:"duration_ms,omitempty"`
-	SavedPath    string    `json:"saved_path,omitempty"`
+	Sequence     int64      `json:"sequence"`
+	URL          string     `json:"url"`
+	Normalized   string     `json:"normalized"`
+	Status       URLStatus  `json:"status"`
+	Depth        int        `json:"depth"`
+	DiscoveredAt time.Time  `json:"discovered_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+	StatusCode   int        `json:"status_code,omitempty"`
+	ErrorMessage string     `json:"error_message,omitempty"`
+	RetryCount   int        `json:"retry_count,omitempty"`
+	NextRetryAt  *time.Time `json:"next_retry_at,omitempty"`
+	Size         int64      `json:"size,omitempty"`
+	DurationMs   int64      `json:"duration_ms,omitempty"`
+	SavedPath    string     `json:"saved_path,omitempty"`
 }
 
 // Stats represents aggregated crawl status counts.
@@ -49,9 +52,22 @@ type Stats struct {
 	TotalDiscovered int `json:"total_discovered"`
 	Pending         int `json:"pending"`
 	InProgress      int `json:"in_progress"`
+	Retrying        int `json:"retrying"`
 	Completed       int `json:"completed"`
 	Failed          int `json:"failed"`
 	RobotsBlocked   int `json:"robots_blocked"`
+}
+
+func cloneURLItem(item *URLItem) URLItem {
+	if item == nil {
+		return URLItem{}
+	}
+	cp := *item
+	if item.NextRetryAt != nil {
+		t := *item.NextRetryAt
+		cp.NextRetryAt = &t
+	}
+	return cp
 }
 
 // Snapshot represents a point-in-time, internally consistent copy of all URL records and statistics.
@@ -128,7 +144,7 @@ func (m *Manager) TrySchedule(rawURL string, depth int) (bool, string, error) {
 	// CRITICAL SECTION END
 }
 
-// MarkInProgress transitions a URL from pending to in_progress.
+// MarkInProgress transitions a URL to in_progress and clears any scheduled retry timestamp.
 func (m *Manager) MarkInProgress(normURL string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -138,6 +154,7 @@ func (m *Manager) MarkInProgress(normURL string) error {
 		return fmt.Errorf("url not found: %s", normURL)
 	}
 	item.Status = StatusInProgress
+	item.NextRetryAt = nil
 	item.UpdatedAt = time.Now()
 	return nil
 }
@@ -159,6 +176,8 @@ func (m *Manager) MarkCompletedWithMetadata(normURL string, statusCode int, size
 	}
 	item.Status = StatusCompleted
 	item.StatusCode = statusCode
+	item.ErrorMessage = ""
+	item.NextRetryAt = nil
 	item.Size = size
 	item.DurationMs = duration.Milliseconds()
 	item.SavedPath = savedPath
@@ -180,6 +199,30 @@ func (m *Manager) MarkFailed(normURL string, statusCode int, err error) error {
 	if err != nil {
 		item.ErrorMessage = err.Error()
 	}
+	item.NextRetryAt = nil
+	item.UpdatedAt = time.Now()
+	return nil
+}
+
+// MarkRetrying transitions a URL to retrying state and records retry count and next retry timestamp.
+func (m *Manager) MarkRetrying(normURL string, statusCode int, err error, retryCount int, nextRetryAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	item, exists := m.urls[normURL]
+	if !exists {
+		return fmt.Errorf("url not found: %s", normURL)
+	}
+	item.Status = StatusRetrying
+	item.StatusCode = statusCode
+	item.RetryCount = retryCount
+	if err != nil {
+		item.ErrorMessage = err.Error()
+	} else {
+		item.ErrorMessage = ""
+	}
+	nr := nextRetryAt.UTC()
+	item.NextRetryAt = &nr
 	item.UpdatedAt = time.Now()
 	return nil
 }
@@ -193,8 +236,8 @@ func (m *Manager) GetStatus(normURL string) (*URLItem, bool) {
 	if !exists {
 		return nil, false
 	}
-	// Return a copy to avoid data race outside lock
-	copied := *item
+	// Return a deep copy to avoid data race outside lock
+	copied := cloneURLItem(item)
 	return &copied, true
 }
 
@@ -204,6 +247,8 @@ func tallyItemStatus(stats *Stats, item *URLItem) {
 		stats.Pending++
 	case StatusInProgress:
 		stats.InProgress++
+	case StatusRetrying:
+		stats.Retrying++
 	case StatusCompleted:
 		stats.Completed++
 	case StatusFailed:
@@ -246,7 +291,7 @@ func (m *Manager) Snapshot() Snapshot {
 	stats.TotalDiscovered = len(m.urls)
 
 	for _, item := range m.urls {
-		urlsCopy = append(urlsCopy, *item) // Value copy: item is a struct with non-pointer fields
+		urlsCopy = append(urlsCopy, cloneURLItem(item))
 		tallyItemStatus(&stats, item)
 	}
 
@@ -275,7 +320,7 @@ func (m *Manager) GetAllItems() []URLItem {
 
 	result := make([]URLItem, 0, len(m.urls))
 	for _, item := range m.urls {
-		result = append(result, *item)
+		result = append(result, cloneURLItem(item))
 	}
 	return result
 }
@@ -345,11 +390,12 @@ func (m *Manager) Restore(records []URLItem, opts RestoreOptions) error {
 			maxSeq = rec.Sequence
 		}
 
-		item := rec
+		item := cloneURLItem(&rec)
 		switch item.Status {
 		case StatusInProgress:
 			// Unfinished or interrupted jobs are demoted to pending for retry
 			item.Status = StatusPending
+			item.NextRetryAt = nil
 			item.UpdatedAt = now
 
 		case StatusCompleted:
@@ -374,8 +420,13 @@ func (m *Manager) Restore(records []URLItem, opts RestoreOptions) error {
 				item.Size = 0
 				item.DurationMs = 0
 				item.StatusCode = 0
+				item.ErrorMessage = ""
+				item.NextRetryAt = nil
 				item.UpdatedAt = now
 			}
+
+		case StatusRetrying:
+			// Preserve StatusRetrying, RetryCount, and cloned NextRetryAt for -resume (D-12)
 
 		case StatusFailed:
 			if opts.RetryFailed {
@@ -383,6 +434,8 @@ func (m *Manager) Restore(records []URLItem, opts RestoreOptions) error {
 				item.Status = StatusPending
 				item.ErrorMessage = ""
 				item.StatusCode = 0
+				item.RetryCount = 0
+				item.NextRetryAt = nil
 				item.UpdatedAt = now
 			}
 
@@ -405,7 +458,7 @@ func (m *Manager) GetPendingItems() []URLItem {
 	var pending []URLItem
 	for _, item := range m.urls {
 		if item.Status == StatusPending {
-			pending = append(pending, *item)
+			pending = append(pending, cloneURLItem(item))
 		}
 	}
 
@@ -414,6 +467,43 @@ func (m *Manager) GetPendingItems() []URLItem {
 	})
 
 	return pending
+}
+
+// GetRetryingItems returns all URLs currently in retrying state, sorted strictly by discovery sequence ascending.
+func (m *Manager) GetRetryingItems() []URLItem {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var retrying []URLItem
+	for _, item := range m.urls {
+		if item.Status == StatusRetrying {
+			retrying = append(retrying, cloneURLItem(item))
+		}
+	}
+
+	sort.Slice(retrying, func(i, j int) bool {
+		return retrying[i].Sequence < retrying[j].Sequence
+	})
+
+	return retrying
+}
+
+// ShiftRetryingNextRetryAt shifts NextRetryAt forward by delta for all retrying URLs
+// so administrative pauses freeze remaining retry backoff durations.
+func (m *Manager) ShiftRetryingNextRetryAt(delta time.Duration) {
+	if delta <= 0 {
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, item := range m.urls {
+		if item.Status == StatusRetrying && item.NextRetryAt != nil {
+			shifted := item.NextRetryAt.Add(delta)
+			item.NextRetryAt = &shifted
+		}
+	}
 }
 
 // GetBySequence returns a copy of the URL item with the matching sequence number,
@@ -432,7 +522,7 @@ func (m *Manager) GetBySequence(seq int64) (*URLItem, bool) {
 
 	for _, item := range m.urls {
 		if item.Sequence == seq {
-			copied := *item
+			copied := cloneURLItem(item)
 			return &copied, true
 		}
 	}
@@ -491,7 +581,7 @@ func (m *Manager) GetFilteredURLs(opts URLFilterOptions) (items []URLItem, total
 		if opts.Depth != nil && item.Depth != *opts.Depth {
 			continue
 		}
-		matching = append(matching, *item)
+		matching = append(matching, cloneURLItem(item))
 	}
 	m.mu.RUnlock()
 

@@ -39,18 +39,23 @@ type WorkerInfo struct {
 
 // Job encapsulates a unit of crawling work assigned to a worker.
 type Job struct {
-	URL   string `json:"url"`
-	Depth int    `json:"depth"`
+	URL        string `json:"url"`
+	Depth      int    `json:"depth"`
+	RetryCount int    `json:"retry_count,omitempty"`
 }
 
 // CrawlResult encapsulates the output of a worker's fetch and parse phase.
 type CrawlResult struct {
 	URL             string        `json:"url"`
 	Depth           int           `json:"depth"`
+	RetryCount      int           `json:"retry_count,omitempty"`
 	StatusCode      int           `json:"status_code"`
 	Size            int64         `json:"size"`
 	Duration        time.Duration `json:"duration"`
 	CrawlDelay      time.Duration `json:"crawl_delay,omitempty"`
+	Retryable       bool          `json:"retryable,omitempty"`
+	RetryAfter      time.Duration `json:"retry_after,omitempty"`
+	HasRetryAfter   bool          `json:"has_retry_after,omitempty"`
 	SavedPath       string        `json:"saved_path"`
 	DiscoveredLinks []string      `json:"discovered_links"`
 	Error           error         `json:"error"`
@@ -173,8 +178,9 @@ func (wp *WorkerPool) runWorker(
 // processJob executes network fetch, disk persistence, and link extraction for a single job.
 func (wp *WorkerPool) processJob(ctx context.Context, workerID int, job Job) CrawlResult {
 	res := CrawlResult{
-		URL:   job.URL,
-		Depth: job.Depth,
+		URL:        job.URL,
+		Depth:      job.Depth,
+		RetryCount: job.RetryCount,
 	}
 
 	// 0. Pre-fetch RFC 9309 robots.txt compliance check (stays off Controller.Run CSP loop)
@@ -200,6 +206,9 @@ func (wp *WorkerPool) processJob(ctx context.Context, workerID int, job Job) Cra
 	res.StatusCode = fetchRes.StatusCode
 	res.Size = fetchRes.Size
 	res.Duration = fetchRes.Duration
+	res.Retryable = fetchRes.Retryable
+	res.RetryAfter = fetchRes.RetryAfter
+	res.HasRetryAfter = fetchRes.HasRetryAfter
 	if res.CrawlDelay == 0 && fetchRes.CrawlDelay > 0 {
 		res.CrawlDelay = fetchRes.CrawlDelay
 	}
