@@ -226,12 +226,12 @@ Then resume in 🟩 T2:
 **4.1 Start the server** · 🟩 T2
 
 ```powershell
-.\data\manual\crawlsync.exe --serve --allow-local --port 8080 --dir data\manual\dash\pages --checkpoint-dir data\manual\dash\checkpoints
+.\data\manual\crawlsync.exe --serve --allow-local --port 8081 --dir data\manual\dash\pages --checkpoint-dir data\manual\dash\checkpoints
 ```
 
 **4.2 Start a crawl** · 🌐 Browser
 
-1. Open `http://127.0.0.1:8080/`. The badge says **Standalone**.
+1. Open `http://127.0.0.1:8081/`. The badge says **Standalone**.
 2. Click **Start crawl** and enter: Seed URL `http://127.0.0.1:9000/`, Max pages `100`, Max depth `6`, Domain delay `1000`.
 3. Click **Start session**.
 
@@ -249,7 +249,7 @@ Then resume in 🟩 T2:
 **4.4 Restart and continue.** Press **Ctrl+C** in 🟩 T2, then run:
 
 ```powershell
-.\data\manual\crawlsync.exe --serve --allow-local --port 8080 --resume --dir data\manual\dash\pages --checkpoint-dir data\manual\dash\checkpoints
+.\data\manual\crawlsync.exe --serve --allow-local --port 8081 --resume --dir data\manual\dash\pages --checkpoint-dir data\manual\dash\checkpoints
 ```
 
 Refresh the 🌐 Browser. ✅ The crawl is **Paused** where you left it. Click **Resume** to finish: 42 discovered, 38 completed, 4 failed.
@@ -263,9 +263,9 @@ Refresh the 🌐 Browser. ✅ The crawl is **Paused** where you left it. Click *
 **4.6 Read the same data from the API** · 🟪 T5
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:8080/api/crawl/status | ConvertTo-Json -Depth 5
-Invoke-RestMethod http://127.0.0.1:8080/api/crawl/stats | ConvertTo-Json -Depth 5
-Invoke-RestMethod "http://127.0.0.1:8080/api/urls?status=failed&limit=5" | ConvertTo-Json -Depth 5
+Invoke-RestMethod http://127.0.0.1:8081/api/crawl/status | ConvertTo-Json -Depth 5
+Invoke-RestMethod http://127.0.0.1:8081/api/crawl/stats | ConvertTo-Json -Depth 5
+Invoke-RestMethod "http://127.0.0.1:8081/api/urls?status=failed&limit=5" | ConvertTo-Json -Depth 5
 ```
 
 Press **Ctrl+C** in 🟩 T2 when you're done.
@@ -285,7 +285,7 @@ python testsite\server.py --port 9000 --delay 3
 **5.2 It refuses to be open without a token** · 🟩 T2
 
 ```powershell
-.\data\manual\crawlsync.exe --mode coordinator --host 0.0.0.0 --port 8080
+.\data\manual\crawlsync.exe --mode coordinator --host 0.0.0.0 --port 8081
 ```
 
 ✅ `refusing to bind coordinator on non-loopback host without a cluster token`
@@ -293,13 +293,13 @@ python testsite\server.py --port 9000 --delay 3
 **5.3 Start the coordinator** · 🟩 T2
 
 ```powershell
-.\data\manual\crawlsync.exe --mode coordinator --port 8080 --cluster-token test-token-123 --allow-local --lease-ttl 10s --heartbeat-interval 2s --dir data\manual\cluster\pages --checkpoint-dir data\manual\cluster\checkpoints
+.\data\manual\crawlsync.exe --mode coordinator --port 8081 --cluster-token test-token-123 --allow-local --lease-ttl 10s --heartbeat-interval 2s --dir data\manual\cluster\pages --checkpoint-dir data\manual\cluster\checkpoints
 ```
 
 **5.4 A worker with the wrong token is rejected** · 🟨 T3
 
 ```powershell
-.\data\manual\crawlsync.exe --mode worker --coordinator http://127.0.0.1:8080 --worker-id worker-1 --workers 2 --allow-local --cluster-token wrong
+.\data\manual\crawlsync.exe --mode worker --coordinator http://127.0.0.1:8081 --worker-id worker-1 --workers 2 --allow-local --cluster-token wrong
 ```
 
 ✅ Exits with `HTTP 401 (UNAUTHORIZED)`.
@@ -307,16 +307,16 @@ python testsite\server.py --port 9000 --delay 3
 **5.5 Start worker 1** · 🟨 T3
 
 ```powershell
-.\data\manual\crawlsync.exe --mode worker --coordinator http://127.0.0.1:8080 --worker-id worker-1 --workers 2 --allow-local --cluster-token test-token-123
+.\data\manual\crawlsync.exe --mode worker --coordinator http://127.0.0.1:8081 --worker-id worker-1 --workers 2 --allow-local --cluster-token test-token-123
 ```
 
 **5.6 Start worker 2** · 🟧 T4
 
 ```powershell
-.\data\manual\crawlsync.exe --mode worker --coordinator http://127.0.0.1:8080 --worker-id worker-2 --workers 2 --allow-local --cluster-token test-token-123
+.\data\manual\crawlsync.exe --mode worker --coordinator http://127.0.0.1:8081 --worker-id worker-2 --workers 2 --allow-local --cluster-token test-token-123
 ```
 
-✅ Refresh `http://127.0.0.1:8080/` in the 🌐 Browser. The badge says **Coordinator**, and the **Cluster** panel lists both workers as Online.
+✅ Refresh `http://127.0.0.1:8081/` in the 🌐 Browser. The badge says **Coordinator**, and the **Cluster** panel lists both workers as Online.
 
 **5.7 The controls need the token** · 🌐 Browser
 
@@ -339,7 +339,7 @@ Right away, run the step 5.5 command again in 🟨 T3.
 **5.9 Restart the coordinator.** While the crawl is still running, press **Ctrl+C** in 🟩 T2 and leave the workers alone. Then run:
 
 ```powershell
-.\data\manual\crawlsync.exe --mode coordinator --port 8080 --cluster-token test-token-123 --allow-local --lease-ttl 10s --heartbeat-interval 2s --resume --dir data\manual\cluster\pages --checkpoint-dir data\manual\cluster\checkpoints
+.\data\manual\crawlsync.exe --mode coordinator --port 8081 --cluster-token test-token-123 --allow-local --lease-ttl 10s --heartbeat-interval 2s --resume --dir data\manual\cluster\pages --checkpoint-dir data\manual\cluster\checkpoints
 ```
 
 If the crawl had already finished, start a new one and try again.
@@ -349,7 +349,7 @@ If the crawl had already finished, start a new one and try again.
 **5.10 Try the API without a token** · 🟪 T5
 
 ```powershell
-Invoke-RestMethod -Method Post http://127.0.0.1:8080/api/crawl/stop -ContentType application/json -Body '{}'
+Invoke-RestMethod -Method Post http://127.0.0.1:8081/api/crawl/stop -ContentType application/json -Body '{}'
 ```
 
 ✅ An error: `401` Unauthorized.
@@ -369,6 +369,7 @@ Remove-Item -Recurse -Force data\manual
 
 | Problem | Fix |
 | :--- | :--- |
+| Port 8081 is taken by another program | Pick another number, such as `8090`, and use it everywhere this guide says `8081`. |
 | `address already in use` | An earlier run is still open. Run `Stop-Process -Name crawlsync -Force`, or press Ctrl+C in T1 for the test website. |
 | Everything fails with 0 completed | Check that T1 is running and that the command has `--allow-local`. |
 | Windows Firewall asks for permission | Local tests work even if you decline. Allow it only for workers on other computers. |
