@@ -28,6 +28,9 @@ const (
 	maxResponseEnvelopeBytes  = 1 << 20
 )
 
+// reportRetryDelays spaces the extra attempts to deliver an ACK/NACK after a transient failure.
+var reportRetryDelays = []time.Duration{250 * time.Millisecond, 1 * time.Second}
+
 // WorkerConfig configures a stateless distributed crawl worker node.
 type WorkerConfig struct {
 	CoordinatorURL  string
@@ -384,16 +387,10 @@ func (w *Worker) processTask(ctx context.Context, task LeasedTask) {
 				HasRetryAfter: fetchRes.HasRetryAfter,
 				CrawlDelayMs:  fetchRes.CrawlDelay.Milliseconds(),
 			}
-			_, err := w.nackTask(ctx, task.LeaseID, nackReq)
-			if err == nil || isHTTPStatus(err, http.StatusConflict) {
-				w.removeActiveLease(task.LeaseID)
-				return
-			}
-			if ctx.Err() != nil {
-				return
-			}
-			log.Printf("[Worker %s WARN] retryable NACK failed for lease %s: %v", w.cfg.WorkerID, task.LeaseID, err)
-			w.removeActiveLease(task.LeaseID)
+			w.reportOutcome(ctx, task, "retryable NACK", func() error {
+				_, err := w.nackTask(ctx, task.LeaseID, nackReq)
+				return err
+			})
 			return
 		}
 
@@ -408,16 +405,10 @@ func (w *Worker) processTask(ctx context.Context, task LeasedTask) {
 			RetryAfterMs:  fetchRes.RetryAfter.Milliseconds(),
 			HasRetryAfter: fetchRes.HasRetryAfter,
 		}
-		_, err := w.ackTask(ctx, task.LeaseID, ackReq)
-		if err == nil || isHTTPStatus(err, http.StatusConflict) {
-			w.removeActiveLease(task.LeaseID)
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		log.Printf("[Worker %s WARN] failed-outcome ACK failed for lease %s: %v", w.cfg.WorkerID, task.LeaseID, err)
-		w.removeActiveLease(task.LeaseID)
+		w.reportOutcome(ctx, task, "failed-outcome ACK", func() error {
+			_, err := w.ackTask(ctx, task.LeaseID, ackReq)
+			return err
+		})
 		return
 	}
 
@@ -451,16 +442,52 @@ func (w *Worker) processTask(ctx context.Context, task LeasedTask) {
 		Links:        links,
 		CrawlDelayMs: fetchRes.CrawlDelay.Milliseconds(),
 	}
-	_, err := w.ackTask(ctx, task.LeaseID, ackReq)
-	if err == nil || isHTTPStatus(err, http.StatusConflict) {
-		w.removeActiveLease(task.LeaseID)
-		return
+	w.reportOutcome(ctx, task, "completed-outcome ACK", func() error {
+		_, err := w.ackTask(ctx, task.LeaseID, ackReq)
+		return err
+	})
+}
+
+// reportOutcome delivers a task result, retrying transient failures with a short backoff.
+// The lease stays active (and heartbeat-renewed) while retrying, and is dropped afterwards
+// even if delivery failed, so the Coordinator can expire it and requeue the URL.
+// On shutdown the lease is kept so shutdown() can release it with a worker_shutdown NACK.
+func (w *Worker) reportOutcome(ctx context.Context, task LeasedTask, label string, send func() error) {
+	var err error
+	for attempt := 0; ; attempt++ {
+		err = send()
+		// A 409 means the lease is already settled, e.g. an earlier attempt succeeded
+		// but its response was lost.
+		if err == nil || isHTTPStatus(err, http.StatusConflict) {
+			w.removeActiveLease(task.LeaseID)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if attempt >= len(reportRetryDelays) || !isTransientReportError(err) {
+			break
+		}
+		timer := time.NewTimer(reportRetryDelays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
-	if ctx.Err() != nil {
-		return
-	}
-	log.Printf("[Worker %s WARN] completed-outcome ACK failed for lease %s: %v", w.cfg.WorkerID, task.LeaseID, err)
+	log.Printf("[Worker %s WARN] %s failed for lease %s: %v", w.cfg.WorkerID, label, task.LeaseID, err)
 	w.removeActiveLease(task.LeaseID)
+}
+
+// isTransientReportError reports whether resending the same ACK/NACK could succeed:
+// network failures and 5xx responses, but not 4xx rejections.
+func isTransientReportError(err error) bool {
+	var se *httpStatusError
+	if errors.As(err, &se) {
+		return se.StatusCode >= 500
+	}
+	return true
 }
 
 // getFetcher returns a cached *fetcher.Fetcher keyed by (seedHost, sameDomainOnly, timeoutMs),
@@ -506,6 +533,17 @@ func (w *Worker) removeActiveLease(leaseID string) {
 	w.leaseMu.Unlock()
 }
 
+func (w *Worker) activeLeaseIDs() []string {
+	w.leaseMu.Lock()
+	defer w.leaseMu.Unlock()
+
+	ids := make([]string, 0, len(w.activeLeases))
+	for id := range w.activeLeases {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 func (w *Worker) drainActiveLeases() []LeasedTask {
 	w.leaseMu.Lock()
 	defer w.leaseMu.Unlock()
@@ -532,6 +570,7 @@ func (w *Worker) sendHeartbeat(ctx context.Context, draining bool) (HeartbeatRes
 	path := "/api/cluster/workers/" + url.PathEscape(w.cfg.WorkerID) + "/heartbeat"
 	err := w.postJSON(ctx, defaultControlHTTPTimeout, path, HeartbeatRequest{
 		Draining: draining,
+		LeaseIDs: w.activeLeaseIDs(),
 	}, &resp)
 	return resp, err
 }

@@ -166,7 +166,7 @@ func TestCoordinator_RegisterAndHeartbeat(t *testing.T) {
 
 	// Renew while active (before expiry).
 	clk.Advance(5 * time.Second)
-	hb, err := coord.Heartbeat("worker-1", HeartbeatRequest{})
+	hb, err := coord.Heartbeat("worker-1", HeartbeatRequest{LeaseIDs: []string{claim.Tasks[0].LeaseID}})
 	if err != nil {
 		t.Fatalf("Heartbeat failed: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestCoordinator_RegisterAndHeartbeat(t *testing.T) {
 
 	// Advance past renewed expiry; Heartbeat must NOT resurrect expired lease.
 	clk.Advance(11 * time.Second)
-	hb2, err := coord.Heartbeat("worker-1", HeartbeatRequest{})
+	hb2, err := coord.Heartbeat("worker-1", HeartbeatRequest{LeaseIDs: []string{claim.Tasks[0].LeaseID}})
 	if err != nil {
 		t.Fatalf("second Heartbeat failed: %v", err)
 	}
@@ -1023,4 +1023,83 @@ func TestCoordinator_ConcurrentStress(t *testing.T) {
 		}(wid, i)
 	}
 	wg.Wait()
+}
+
+// A lease the worker does not report must expire and be requeued even while that worker ID
+// keeps heartbeating. This covers a restart with the same worker ID and a lost claim response.
+func TestCoordinator_UnreportedLeaseIsReclaimed(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
+	coord := NewCoordinator(CoordinatorConfig{
+		LeaseTTL:          10 * time.Second,
+		HeartbeatInterval: 3 * time.Second,
+		ReaperInterval:    time.Hour, // reaped manually below
+		NowFunc:           clk.Now,
+		AllowLocal:        true,
+	})
+	register := func(id string) {
+		t.Helper()
+		if _, err := coord.RegisterWorker(RegisterWorkerRequest{WorkerID: id, Concurrency: 2}); err != nil {
+			t.Fatalf("register %s failed: %v", id, err)
+		}
+	}
+	register("w1")
+	register("w2")
+
+	dir := t.TempDir()
+	mgr := urlmanager.NewManager()
+	_, cancel, done := startTestSession(t, coord, controller.Config{
+		StartURL:      "http://example.com/",
+		MaxPages:      10,
+		MaxDepth:      1,
+		StorageDir:    filepath.Join(dir, "pages"),
+		CheckpointDir: filepath.Join(dir, "cp"),
+		AllowLocal:    true,
+		RespectRobots: boolPtr(false),
+		DomainDelay:   durPtr(0),
+	}, mgr)
+	defer func() {
+		cancel()
+		<-done
+	}()
+	waitForCondition(t, time.Second, "seed enqueued", func() bool {
+		return mgr.GetStats().TotalDiscovered == 1
+	})
+
+	claim, err := coord.ClaimTasks(context.Background(), ClaimTasksRequest{WorkerID: "w1", MaxTasks: 1})
+	if err != nil || len(claim.Tasks) != 1 {
+		t.Fatalf("expected 1 leased task, got %d (err=%v)", len(claim.Tasks), err)
+	}
+	leaseID := claim.Tasks[0].LeaseID
+
+	// Another worker cannot renew a lease it does not own.
+	if hb, err := coord.Heartbeat("w2", HeartbeatRequest{LeaseIDs: []string{leaseID}}); err != nil || hb.RenewedLeases != 0 {
+		t.Fatalf("foreign heartbeat must renew nothing, got %+v (err=%v)", hb, err)
+	}
+
+	// The w1 process restarts with the same ID and no memory of the lease.
+	register("w1")
+	for i := 0; i < 2; i++ {
+		clk.Advance(3 * time.Second)
+		if hb, err := coord.Heartbeat("w1", HeartbeatRequest{}); err != nil || hb.RenewedLeases != 0 {
+			t.Fatalf("unreported lease must not be renewed, got %+v (err=%v)", hb, err)
+		}
+	}
+	// A lease missing from one heartbeat is not dropped early: it may have just been issued.
+	if n := coord.reapExpired(); n != 0 {
+		t.Fatalf("lease reclaimed before its TTL elapsed (n=%d)", n)
+	}
+
+	clk.Advance(5 * time.Second)
+	if n := coord.reapExpired(); n != 1 {
+		t.Fatalf("expected orphaned lease to be reclaimed, got %d", n)
+	}
+	again, err := coord.ClaimTasks(context.Background(), ClaimTasksRequest{WorkerID: "w1", MaxTasks: 1})
+	if err != nil || len(again.Tasks) != 1 || again.Tasks[0].URL != claim.Tasks[0].URL {
+		t.Fatalf("expected the reclaimed URL to be claimable again, got %+v (err=%v)", again, err)
+	}
+
+	tooMany := make([]string, maxHeartbeatLeases+1)
+	if _, err := coord.Heartbeat("w1", HeartbeatRequest{LeaseIDs: tooMany}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("expected ErrInvalidRequest for oversized lease_ids, got %v", err)
+	}
 }

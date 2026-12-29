@@ -25,6 +25,8 @@ class CrawlSyncAPI {
 
     this.baseURL = savedBase || options.baseURL || defaultBase;
     this.timeoutMs = options.timeoutMs || 8000;
+    // Kept per tab (sessionStorage) and sent only with POST control requests.
+    this.token = sessionStorage.getItem('crawlsync_cluster_token') || '';
     this.isOnline = null; // null = unprobed, true = online, false = offline
     this.connectionListeners = new Set();
   }
@@ -40,6 +42,19 @@ class CrawlSyncAPI {
     }
     this.baseURL = clean;
     localStorage.setItem('crawlsync_api_base', clean);
+  }
+
+  /**
+   * Set the cluster token used for crawl controls. An empty value clears it.
+   * @param {string} token
+   */
+  setToken(token) {
+    this.token = (token || '').trim();
+    if (this.token) {
+      sessionStorage.setItem('crawlsync_cluster_token', this.token);
+    } else {
+      sessionStorage.removeItem('crawlsync_cluster_token');
+    }
   }
 
   /**
@@ -82,6 +97,10 @@ class CrawlSyncAPI {
       ...(options.headers || {})
     };
 
+    if (this.token && options.method === 'POST') {
+      headers['Authorization'] = `Bearer ${this.token}`;
+    }
+
     if (options.body && typeof options.body === 'object') {
       headers['Content-Type'] = 'application/json';
       options.body = JSON.stringify(options.body);
@@ -107,7 +126,10 @@ class CrawlSyncAPI {
 
       if (!response.ok) {
         const errorDetail = (json && json.error) ? json.error : {};
-        const err = new Error(errorDetail.message || `HTTP ${response.status}: ${response.statusText}`);
+        const message = response.status === 401
+          ? 'This server needs the cluster token. Add it in API settings, then try again.'
+          : errorDetail.message;
+        const err = new Error(message || `HTTP ${response.status}: ${response.statusText}`);
         err.status = response.status;
         err.code = errorDetail.code || 'HTTP_ERROR';
         err.details = errorDetail;

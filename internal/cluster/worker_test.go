@@ -614,3 +614,93 @@ func TestWorker_RetryableVsPermanentErrors(t *testing.T) {
 		}
 	}
 }
+
+// A result upload that fails must never strand the crawl: transient failures are retried, and
+// an undeliverable result leads to the lease expiring and the URL being handed out again,
+// all while the same worker keeps heartbeating.
+func TestWorker_FailedAckDoesNotStrandCrawl(t *testing.T) {
+	cases := []struct {
+		name          string
+		failAcks      int32
+		status        int
+		wantReclaimed int64
+		wantFetches   int32
+	}{
+		{"transient failure is retried", 1, http.StatusServiceUnavailable, 0, 1},
+		{"undeliverable result is reclaimed", 1, http.StatusRequestEntityTooLarge, 1, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var fetches atomic.Int32
+			site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fetches.Add(1)
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte("<html>ok</html>"))
+			}))
+			defer site.Close()
+
+			coord := NewCoordinator(CoordinatorConfig{
+				LeaseTTL:          800 * time.Millisecond,
+				HeartbeatInterval: 100 * time.Millisecond,
+				ReaperInterval:    50 * time.Millisecond,
+				AllowLocal:        true,
+			})
+			backend := newCoordinatorTestServer(t, coord, "")
+			var acks atomic.Int32
+			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/ack") && acks.Add(1) <= tc.failAcks {
+					writeTestErr(w, tc.status, "INJECTED", "injected failure")
+					return
+				}
+				backend.Config.Handler.ServeHTTP(w, r)
+			}))
+			defer front.Close()
+
+			dir := t.TempDir()
+			mgr := urlmanager.NewManager()
+			_, cancel, done := startTestSession(t, coord, controller.Config{
+				StartURL:      site.URL + "/",
+				MaxPages:      1,
+				StorageDir:    filepath.Join(dir, "pages"),
+				CheckpointDir: filepath.Join(dir, "cp"),
+				AllowLocal:    true,
+				RespectRobots: boolPtr(false),
+				DomainDelay:   durPtr(0),
+			}, mgr)
+			defer cancel()
+
+			worker, err := NewWorker(WorkerConfig{CoordinatorURL: front.URL, WorkerID: "w1", AllowLocal: true})
+			if err != nil {
+				t.Fatalf("NewWorker failed: %v", err)
+			}
+			wctx, wcancel := context.WithCancel(context.Background())
+			wdone := make(chan struct{})
+			go func() {
+				defer close(wdone)
+				_ = worker.Run(wctx)
+			}()
+			defer func() {
+				wcancel()
+				<-wdone
+			}()
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("session failed: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("crawl never completed after a failed ACK")
+			}
+			if st := mgr.GetStats(); st.Completed != 1 {
+				t.Fatalf("expected 1 completed URL, got %+v", st)
+			}
+			if got := coord.ClusterStatus().ReclaimedLeases; got != tc.wantReclaimed {
+				t.Errorf("reclaimed leases = %d, want %d", got, tc.wantReclaimed)
+			}
+			if got := fetches.Load(); got != tc.wantFetches {
+				t.Errorf("page fetches = %d, want %d", got, tc.wantFetches)
+			}
+		})
+	}
+}

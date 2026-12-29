@@ -583,7 +583,7 @@ func TestCluster_CoordinatorCrawlRunnerLifecycle(t *testing.T) {
 
 	// Start via HTTP /api/crawl/start to verify full REST API reuse in coordinator mode.
 	startBody := fmt.Sprintf(`{"url":"%s/","workers":2,"max_pages":4,"max_depth":2,"respect_robots":false,"domain_delay_ms":0}`, ts.URL)
-	startRec := doClusterJSONRequest(handler, http.MethodPost, "/api/crawl/start", "", []byte(startBody))
+	startRec := doClusterJSONRequest(handler, http.MethodPost, "/api/crawl/start", testClusterToken, []byte(startBody))
 	if startRec.Code != http.StatusAccepted {
 		t.Fatalf("POST /api/crawl/start expected 202, got %d: %s", startRec.Code, startRec.Body.String())
 	}
@@ -611,7 +611,7 @@ func TestCluster_CoordinatorCrawlRunnerLifecycle(t *testing.T) {
 	}
 
 	// Pause via /api/crawl/pause; claims must return zero tasks while paused.
-	pauseRec := doClusterJSONRequest(handler, http.MethodPost, "/api/crawl/pause", "", nil)
+	pauseRec := doClusterJSONRequest(handler, http.MethodPost, "/api/crawl/pause", testClusterToken, nil)
 	if pauseRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/crawl/pause expected 200, got %d: %s", pauseRec.Code, pauseRec.Body.String())
 	}
@@ -624,7 +624,7 @@ func TestCluster_CoordinatorCrawlRunnerLifecycle(t *testing.T) {
 	}
 
 	// Resume via /api/crawl/resume; child task /p1 must become claimable again.
-	resumeRec := doClusterJSONRequest(handler, http.MethodPost, "/api/crawl/resume", "", nil)
+	resumeRec := doClusterJSONRequest(handler, http.MethodPost, "/api/crawl/resume", testClusterToken, nil)
 	if resumeRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/crawl/resume expected 200, got %d: %s", resumeRec.Code, resumeRec.Body.String())
 	}
@@ -648,7 +648,7 @@ func TestCluster_CoordinatorCrawlRunnerLifecycle(t *testing.T) {
 	}
 
 	// Stop cleanly while child lease is active.
-	stopRec := doClusterJSONRequest(handler, http.MethodPost, "/api/crawl/stop", "", nil)
+	stopRec := doClusterJSONRequest(handler, http.MethodPost, "/api/crawl/stop", testClusterToken, nil)
 	if stopRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/crawl/stop expected 200, got %d: %s", stopRec.Code, stopRec.Body.String())
 	}
@@ -666,5 +666,41 @@ func TestCluster_CoordinatorCrawlRunnerLifecycle(t *testing.T) {
 	lateAckRec := doClusterJSONRequest(handler, http.MethodPost, "/api/cluster/tasks/"+childTask.LeaseID+"/ack", testClusterToken, lateAck)
 	if lateAckRec.Code != http.StatusConflict {
 		t.Fatalf("late ACK after stop expected 409, got %d: %s", lateAckRec.Code, lateAckRec.Body.String())
+	}
+}
+
+// Test 7: Mutating crawl controls require the cluster token when one is configured (SEC-01);
+// read-only endpoints stay open, and without a token nothing changes.
+func TestCluster_CrawlControlsRequireToken(t *testing.T) {
+	controls := []string{"start", "pause", "resume", "stop", "checkpoint"}
+
+	svc, _, handler, _ := setupClusterTestHandler(t, testClusterToken)
+	before := svc.GetStatus().State
+	for _, action := range controls {
+		target := "/api/crawl/" + action
+		for _, token := range []string{"", "wrong-token"} {
+			rec := doClusterJSONRequest(handler, http.MethodPost, target, token, []byte(`{"url":"http://127.0.0.1:1/"}`))
+			if rec.Code != http.StatusUnauthorized {
+				t.Errorf("%s with token %q: expected 401, got %d: %s", target, token, rec.Code, rec.Body.String())
+			}
+		}
+	}
+	if st := svc.GetStatus().State; st != before {
+		t.Errorf("rejected requests changed crawl state from %s to %s", before, st)
+	}
+	rec := doClusterJSONRequest(handler, http.MethodPost, "/api/crawl/pause", testClusterToken, nil)
+	if rec.Code == http.StatusUnauthorized {
+		t.Errorf("valid token was rejected: %s", rec.Body.String())
+	}
+	if rec := doClusterJSONRequest(handler, http.MethodGet, "/api/crawl/status", "", nil); rec.Code != http.StatusOK {
+		t.Errorf("GET /api/crawl/status should stay open, got %d", rec.Code)
+	}
+
+	_, _, open, _ := setupClusterTestHandler(t, "")
+	for _, action := range controls {
+		rec := doClusterJSONRequest(open, http.MethodPost, "/api/crawl/"+action, "", []byte(`{}`))
+		if rec.Code == http.StatusUnauthorized {
+			t.Errorf("%s must not require a token when none is configured", action)
+		}
 	}
 }

@@ -61,6 +61,7 @@ CrawlSync periodically creates **atomic checkpoints** on disk. When restarted wi
 - **Runtime Pause & Resume:** Pause the crawl via nil-channel `select` gating to halt new job dispatch immediately while allowing in-flight downloads to finish cleanly. Resume dispatching at any time.
 - **Graceful Shutdown:** Traps `SIGINT` (Ctrl+C) and `SIGTERM`, allows in-flight workers to conclude, drains results, and commits a final shutdown checkpoint before exiting cleanly.
 - **Operational Web Dashboard:** Graphite-themed monitoring console (`--serve`) featuring adaptive telemetry polling, Chart.js outcome distribution, live worker goroutine status, paginated URL Explorer, and dynamic host/domain/depth configuration.
+- **Distributed Crawling:** One coordinator and any number of stateless workers over HTTP, with leased tasks, heartbeats, and automatic requeueing when a worker disappears.
 - **URL Explorer with Filtering & Pagination:** Browse discovered URLs by status (`all`, `completed`, `pending`, `failed`), depth, and sequence order without UI lag.
 - **SSRF & Domain Boundary Defense:** Blocks requests to localhost, private RFC 1918/loopback subnets, and cloud metadata IPs by default (unless `--allow-local` is set), disables `HTTP_PROXY` env forwarding when local access is restricted, validates redirect target DNS IPs before following redirects, enforces `SameDomainOnly` across redirects, and handles portless IPv6 literals safely during recovery.
 
@@ -73,7 +74,7 @@ CrawlSync periodically creates **atomic checkpoints** on disk. When restarted wi
 2. **Scheduling:** The starting URL is normalized and scheduled into the thread-safe `URLManager` with status `pending`.
 3. **Dispatch:** The centralized Controller pulls URLs from the internal pending queue and dispatches `Job` tasks over an unbuffered `jobsChan` rendezvous channel into the worker pool.
 4. **Concurrent Fetch:** An idle worker goroutine receives the job, performs an SSRF-checked HTTP GET request with a timeout deadline, rejects non-2xx HTTP status codes (`4xx`/`5xx`) and non-HTML content types, and enforces response size caps (5 MB).
-5. **Persistence Before Completion:** The worker writes the raw HTML to a temporary file on disk, invokes `f.Sync()`, and renames it to `data/pages/<slug>.html`. **Rule 1 Invariant:** A page is marked `completed` only *after* its HTML is safely on disk.
+5. **Persistence Before Completion:** The worker writes the raw HTML to a temporary file on disk, invokes `f.Sync()`, and renames it to `data/pages/<ab>/<slug>_<hash>.html`, where `<ab>` is the first two hex characters of the URL hash. **Rule 1 Invariant:** A page is marked `completed` only *after* its HTML is safely on disk.
 6. **Link Parsing:** The worker parses hyperlinks from the HTML stream, converts relative paths to absolute URLs, filters out external domains (if same-domain is enabled), and bundles discovered URLs into a `CrawlResult`.
 7. **Results Aggregation:** The worker sends the `CrawlResult` over `resultsChan` back to the Controller. The Controller updates statistics and calls `TrySchedule()` on each newly discovered URL.
 8. **Periodic Checkpoint:** At safe event loop boundaries, the Controller snapshots state and atomically commits `checkpoint.json`.
@@ -103,7 +104,7 @@ flowchart TD
     end
 
     subgraph Disk ["Non-Volatile Storage"]
-        DISK_PAGES["data/pages/*.html"]
+        DISK_PAGES["data/pages/&lt;ab&gt;/*.html"]
         DISK_CP["data/checkpoints/checkpoint.json"]
         DISK_PREV["data/checkpoints/checkpoint.prev.json"]
     end
@@ -157,6 +158,11 @@ crawlsync/
 │   └── crawlsync/
 │       └── main.go                  # CLI & Server entrypoint, flag parsing, signal handling
 ├── internal/
+│   ├── cluster/
+│   │   ├── coordinator.go           # Task leases, heartbeats, stale-lease reaper, page persistence
+│   │   ├── worker.go                # Stateless worker: claim, fetch, report results
+│   │   ├── protocol.go              # Coordinator/worker JSON messages and limits
+│   │   └── auth.go                  # Cluster token check and safe-bind rule
 │   ├── controller/
 │   │   ├── controller.go            # Scheduler event loop, lifecycle state machine, pause/resume
 │   │   ├── worker.go                # Worker pool management, HTML downloading, disk writing
@@ -169,6 +175,7 @@ crawlsync/
 │   │   └── links_test.go            # HTML link extraction tests
 │   ├── server/
 │   │   ├── handlers.go              # REST API route handlers (/api/crawl/*, /api/workers)
+│   │   ├── cluster_handlers.go      # Coordinator endpoints for workers (/api/cluster/*)
 │   │   ├── handlers_url.go          # Paginated, filtered, and sorted URL queries (/api/urls)
 │   │   ├── models.go                # JSON request/response Data Transfer Objects (DTOs)
 │   │   ├── service.go               # Thread-safe bridge between HTTP API and Crawler Controller
@@ -200,7 +207,7 @@ crawlsync/
 │   ├── fixtures/duplicate-test/     # Deterministic duplicate-discovery verification fixture
 │   └── *.html                       # Academic OS topic pages and intentional 404 test links
 ├── data/                            # Runtime Storage (Excluded from Git)
-│   ├── pages/                       # Downloaded HTML files (*.html)
+│   ├── pages/                       # Downloaded HTML files, in hash-prefix folders (<ab>/*.html)
 │   └── checkpoints/                 # Checkpoint snapshots (checkpoint.json, checkpoint.prev.json)
 ├── docs/                            # Documentation, Audits & Academic Reports
 │   ├── ARCHITECTURE.md              # Deep architectural specification
@@ -369,6 +376,25 @@ http://127.0.0.1:8080/
 ```bash
 go run ./cmd/crawlsync --serve --allow-local --port 8081
 ```
+
+### Mode 3: Distributed Mode (Coordinator + Workers)
+
+The coordinator owns the queue, `robots.txt` rules, per-site pacing, and saved pages. Workers only fetch pages and report back, so you can add or remove them during a crawl.
+
+```bash
+# Machine A: coordinator and dashboard
+go run ./cmd/crawlsync --mode coordinator --host 0.0.0.0 --port 8080 --cluster-token "<long-random-secret>"
+
+# Machine B, C, ...: workers
+go run ./cmd/crawlsync --mode worker --coordinator http://<machine-A>:8080 --workers 8 --cluster-token "<long-random-secret>"
+```
+
+Then open the dashboard on Machine A, enter the token under **API settings**, and start a crawl.
+
+- **Token:** You can set `CRAWLSYNC_CLUSTER_TOKEN` instead of `--cluster-token`. A coordinator refuses to listen beyond localhost without a token.
+- **What it protects:** All worker endpoints and the crawl controls (start, pause, resume, stop, checkpoint). Status pages and the list of crawled URLs are readable without it.
+- **Leases:** Each URL is lent to a worker for `--lease-ttl` (default `30s`) and renewed by heartbeats (`--heartbeat-interval`, default `10s`). If a worker stops reporting a URL, the lease expires and the URL is requeued.
+- **Upgrading:** Run the same CrawlSync version on the coordinator and all workers.
 
 ---
 
@@ -568,9 +594,9 @@ For complete experimental details, mathematical derivations, and Operating Syste
 CrawlSync began as a single-node Operating Systems concurrency prototype and still has intentional scope limits as it evolves toward production distributed crawling:
 
 1. **No JavaScript Execution:** CrawlSync downloads raw HTML over HTTP/HTTPS. It does not run a headless browser engine (such as Chromium) and cannot execute client-side single-page applications that render content dynamically via client-side JavaScript.
-2. **Single-Node Channel Coordination:** Workers currently coordinate via in-memory Go channels and lock-protected registries on a single machine; multi-node distributed scheduling is planned in the upcoming roadmap below.
+2. **No Built-in TLS:** The coordinator serves plain HTTP, so the cluster token and page contents are readable on the network path. Use a trusted network, a VPN, or a TLS reverse proxy.
 3. **HTML-Only Fetcher Scope:** Today `Fetcher.Fetch` filters responses to HTML content (`text/html`, `application/xhtml+xml`) so non-HTML assets (images, PDFs, binaries) are skipped until asset-export milestones.
-4. **Flat Page Storage & Scan-Based Stats:** Downloaded HTML files currently live in a single flat `data/pages/` directory (hash-prefix sharding planned in Phase 4), and `URLManager.GetStats()` scans all tracked URLs per call (`PERF-01`).
+4. **Single Coordinator:** In distributed mode one coordinator owns the queue, deduplication, and page storage. If it stops, crawling stops until it is restarted with `--resume`.
 
 ---
 
@@ -588,10 +614,11 @@ Following the completed OS assignment prototype, CrawlSync is being systematical
 - **RFC 9309 `robots.txt` Compliance (Phase 2):** Per-host `RobotsCache` (`internal/fetcher/robots.go`) with `singleflight` request deduplication, bounded 1,024-host LRU caching (24h positive / 5m negative TTL), 500 KiB body cap, SSRF-safe transport, `Allow`/`Disallow` rule matching (`4xx` allow-all, `5xx`/timeout fail-closed), 30s-capped `Crawl-delay` extraction, `robots_blocked` stats/DTOs, and `--ignore-robots` opt-out.
 - **Per-Domain Rate Limiting & Retry/Backoff Scheduler (Phase 3):** Single-owner `HostFrontier` (`internal/controller/frontier.go`) with per-host FIFO queues, round-robin dispatch, `golang.org/x/time/rate` token buckets (`--domain-delay`, default `500ms`), `Retry-After` honoring, capped full-jitter exponential backoff (`--max-retries`, default `3`), `retrying` URL status persisted across pause/resume and checkpoints, and dashboard KPI/chart/filter visibility.
 
+- **Storage Decoupling & Sharding (Phase 4):** `Frontier`, `URLStore`, `SessionStore`, and `PageStore` interfaces, hash-prefixed page folders (older flat checkpoints still resume), and `O(1)` stats (`PERF-01`).
+- **Distributed Crawling (Phase 5):** Coordinator and stateless workers with task leases, heartbeats, shared `robots.txt` and deduplication state, a cluster panel in the dashboard, and token-protected crawl controls (`SEC-01`).
+
 ### Planned Engineering Roadmap
-1. **Storage Decoupling & Filesystem Sharding (Next — Phase 4):** Extract `Frontier`, `URLStore`, and `SessionStore` interfaces so in-memory stores can swap cleanly for persistent backends, and shard `data/pages/` into hash-prefixed directories to eliminate flat-directory filesystem bottlenecks at scale.
-2. **Distributed Crawling Architecture (Phase 5):** Scale out horizontally with a host-partitioned Coordinator and stateless Worker nodes coordinated via task leases (`ACK`/`NACK`), worker heartbeats, shared `robots.txt`/deduplication state, and cluster-wide monitoring in the dashboard.
-3. **Long-Term Application & Optimization Goals:** Evolve the engine into a generalized **Any-Site to Markdown + Images ZIP** web exporter backed by persistent SQL (`SQLite`/`PostgreSQL`) metadata and object storage, alongside `O(1)` incremental telemetry counters (`PERF-01`), asynchronous background checkpointing (`PERF-02`), `Sitemap:` discovery, and optional API authentication.
+1. **Long-Term Application & Optimization Goals:** Evolve the engine into a generalized **Any-Site to Markdown + Images ZIP** web exporter backed by persistent SQL (`SQLite`/`PostgreSQL`) metadata and object storage, alongside asynchronous background checkpointing (`PERF-02`) and `Sitemap:` discovery.
 
 ---
 

@@ -318,11 +318,17 @@ func (c *Coordinator) RegisterWorker(req RegisterWorkerRequest) (RegisterWorkerR
 	}, nil
 }
 
-// Heartbeat refreshes worker liveness and extends ONLY active non-expired leases.
-// Expired leases are never resurrected.
+// Heartbeat refreshes worker liveness and extends ONLY the non-expired leases the worker
+// lists in req.LeaseIDs. A lease the worker does not list is left to expire: it may have just
+// been issued (it still has its full TTL until the next heartbeat) or it may be orphaned, in
+// which case the reaper requeues its URL. Expired leases are never resurrected.
 func (c *Coordinator) Heartbeat(workerID string, req HeartbeatRequest) (HeartbeatResponse, error) {
 	if err := ValidateWorkerID(workerID); err != nil {
 		return HeartbeatResponse{}, err
+	}
+
+	if len(req.LeaseIDs) > maxHeartbeatLeases {
+		return HeartbeatResponse{}, fmt.Errorf("%w: lease_ids count %d exceeds limit %d", ErrInvalidRequest, len(req.LeaseIDs), maxHeartbeatLeases)
 	}
 
 	c.mu.Lock()
@@ -340,8 +346,9 @@ func (c *Coordinator) Heartbeat(workerID string, req HeartbeatRequest) (Heartbea
 	renewed := 0
 	if c.active && !c.stopping && !c.stopped {
 		newExp := now.Add(c.cfg.LeaseTTL)
-		for _, lease := range c.leases {
-			if lease.workerID == workerID && lease.sessionGen == c.sessionGen && now.Before(lease.expiresAt) {
+		for _, id := range req.LeaseIDs {
+			lease, held := c.leases[id]
+			if held && lease.workerID == workerID && lease.sessionGen == c.sessionGen && now.Before(lease.expiresAt) {
 				lease.expiresAt = newExp
 				renewed++
 			}

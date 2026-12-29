@@ -22,7 +22,7 @@ import (
 type HandlerConfig struct {
 	Service      *CrawlerService
 	Coordinator  *cluster.Coordinator // Optional distributed coordinator; enables worker/task endpoints when non-nil
-	ClusterToken string               // Optional bearer token protecting worker/task endpoints in coordinator mode
+	ClusterToken string               // Optional bearer token protecting worker/task and mutating crawl endpoints in coordinator mode
 	CORSOrigins  []string
 	StaticFS     fs.FS  // Optional custom filesystem for dashboard assets (defaults to embedded web.Files())
 	StaticDir    string // Optional on-disk directory for live frontend development
@@ -40,13 +40,15 @@ func NewHandler(cfg HandlerConfig) http.Handler {
 
 	// 1. Register API routes using Go 1.22+ method-aware routing patterns.
 	// In Go 1.22 ServeMux, these exact /api/... routes take strict precedence over the root "GET /".
-	mux.HandleFunc("POST /api/crawl/start", h.handleCrawlStart)
+	// Mutating crawl controls need the cluster token whenever one is configured (SEC-01);
+	// read-only telemetry stays open so the dashboard can load without it.
+	mux.HandleFunc("POST /api/crawl/start", requireClusterAuth(cfg.ClusterToken, h.handleCrawlStart))
 	mux.HandleFunc("GET /api/crawl/status", h.handleCrawlStatus)
 	mux.HandleFunc("GET /api/crawl/stats", h.handleCrawlStats)
-	mux.HandleFunc("POST /api/crawl/pause", h.handleCrawlPause)
-	mux.HandleFunc("POST /api/crawl/resume", h.handleCrawlResume)
-	mux.HandleFunc("POST /api/crawl/stop", h.handleCrawlStop)
-	mux.HandleFunc("POST /api/crawl/checkpoint", h.handleCrawlCheckpoint)
+	mux.HandleFunc("POST /api/crawl/pause", requireClusterAuth(cfg.ClusterToken, h.handleCrawlPause))
+	mux.HandleFunc("POST /api/crawl/resume", requireClusterAuth(cfg.ClusterToken, h.handleCrawlResume))
+	mux.HandleFunc("POST /api/crawl/stop", requireClusterAuth(cfg.ClusterToken, h.handleCrawlStop))
+	mux.HandleFunc("POST /api/crawl/checkpoint", requireClusterAuth(cfg.ClusterToken, h.handleCrawlCheckpoint))
 	mux.HandleFunc("GET /api/workers", h.handleWorkers)
 	mux.HandleFunc("GET /api/urls", h.handleURLList)
 	mux.HandleFunc("GET /api/urls/{id}", h.handleURLDetail)

@@ -18,6 +18,7 @@ const (
 	MaxAckLinks               = 10000
 	MaxLinkLength             = 4096
 	MaxTrackedWorkers         = 1024
+	maxHeartbeatLeases        = 256
 
 	ReasonWorkerShutdown = "worker_shutdown"
 	ReasonRetryableError = "retryable_error"
@@ -63,9 +64,12 @@ type RegisterWorkerResponse struct {
 	SessionID           string `json:"session_id"`
 }
 
-// HeartbeatRequest reports worker liveness and draining state.
+// HeartbeatRequest reports worker liveness, draining state, and the leases this worker
+// process still holds. The Coordinator renews only the listed leases, so a lease the
+// worker lost track of (restart, lost claim response, failed ACK) expires and is reclaimed.
 type HeartbeatRequest struct {
-	Draining bool `json:"draining"`
+	Draining bool     `json:"draining"`
+	LeaseIDs []string `json:"lease_ids"`
 }
 
 // HeartbeatResponse confirms how many active non-expired leases were renewed.

@@ -20,6 +20,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnCloseSettingsModal = document.getElementById('btn-close-settings-modal');
   const btnCancelSettingsModal = document.getElementById('btn-cancel-settings-modal');
   const inputApiBase = document.getElementById('setting-api-base');
+  const inputClusterToken = document.getElementById('setting-cluster-token');
   const btnTestConn = document.getElementById('btn-test-connection');
   const testConnResult = document.getElementById('test-connection-result');
 
@@ -315,6 +316,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       if (modalSettings) {
         if (inputApiBase) inputApiBase.value = api.baseURL;
+        if (inputClusterToken) inputClusterToken.value = api.token;
         modalSettings.classList.add('modal-visible');
         if (inputApiBase) inputApiBase.focus();
       }
@@ -363,6 +365,7 @@ document.addEventListener('DOMContentLoaded', () => {
         api.setBaseURL(newBase);
         Components.showToast(`API Base URL updated to: ${newBase || 'default'}`, 'info');
       }
+      if (inputClusterToken) api.setToken(inputClusterToken.value);
       closeSettingsModal();
       await dashboard.refreshAll();
     });

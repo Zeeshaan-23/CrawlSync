@@ -35,6 +35,11 @@ When a request fails, the server returns an appropriate HTTP 4xx or 5xx code wit
 
 ---
 
+### Authentication
+When the server runs as a coordinator with a cluster token, every `POST /api/crawl/*` request must send `Authorization: Bearer <token>`. Otherwise it returns `401` with code `UNAUTHORIZED`. `GET` endpoints need no token.
+
+---
+
 ## 2. API Endpoints Specification
 
 ### 2.1 POST `/api/crawl/start`

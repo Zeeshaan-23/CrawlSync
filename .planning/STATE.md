@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-12-12)
 
 Phase: 5 — Distributed Crawling Architecture (Complete)
 Plan: 4/4 verified (05-01, 05-02, 05-03, 05-04)
-Status: Complete (all 12/12 v1 requirements verified)
+Status: Complete (all 13/13 v1 requirements verified)
 Last activity: 2026-12-29 — Phase 5 verified green (`go vet`, `go build`, `go test -count=1 -race ./...`, `scripts/ci.ps1 -StrictHttpErrors` including multi-process distributed E2E)
 
 Progress: [██████████] 100%
@@ -74,7 +74,8 @@ None yet.
 
 ### Blockers/Concerns
 
-None yet.
+- [Phase 5 audit, 2026-12-29] Fixed: orphaned leases renewed forever (heartbeats now list held leases) and unauthenticated crawl controls (`SEC-01`).
+- [Phase 5 audit, 2026-12-29] Open: the dashboard has no per-domain politeness/retry view, which Phase 5 success criterion 4 asks for.
 
 ## Deferred Items
 

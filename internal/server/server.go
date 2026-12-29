@@ -38,7 +38,7 @@ type ServerConfig struct {
 	EphemeralPort          bool // If true, allows binding to port 0 (OS allocates an available local port for testing)
 	Service                *CrawlerService
 	Coordinator            *cluster.Coordinator // Optional distributed coordinator; enables cluster routes and fail-closed bind check
-	ClusterToken           string               // Optional bearer token protecting cluster worker/task routes
+	ClusterToken           string               // Optional bearer token protecting cluster worker/task and mutating crawl routes
 	CORSOrigins            []string
 	StaticFS               fs.FS                           // Optional custom static filesystem
 	StaticDir              string                          // Optional on-disk directory for dashboard assets
