@@ -77,6 +77,10 @@
   padding: 0;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html, body {
   height: 100%;
   background-color: var(--bg-canvas);
@@ -818,6 +822,31 @@ a:hover {
 }
 .badge-idle .badge-dot {
   background-color: var(--text-muted);
+}
+
+.state-badge.badge-url-failed {
+  border-color: rgba(229, 72, 77, 0.25);
+}
+.state-badge.badge-url-failed .badge-dot {
+  background-color: var(--color-danger);
+}
+
+.cluster-metrics-strip {
+  grid-template-columns: repeat(3, 1fr);
+  margin-bottom: 16px;
+}
+
+.cluster-worker-id {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.cluster-num-cell {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 
 /* ==========================================================================
@@ -1649,7 +1678,8 @@ a:hover {
     display: none;
   }
   .stats-grid,
-  .secondary-metrics-bar {
+  .secondary-metrics-bar,
+  .cluster-metrics-strip {
     grid-template-columns: 1fr;
   }
   .bottom-control-pill {

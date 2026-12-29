@@ -204,6 +204,23 @@ class CrawlSyncAPI {
   }
 
   /**
+   * GET /api/cluster/status
+   * Coordinator lease telemetry and registered worker nodes.
+   * Returns a standalone fallback object on 404 for backward compatibility.
+   * @returns {Promise<ClusterStatus>}
+   */
+  async getClusterStatus() {
+    try {
+      return await this._request('/api/cluster/status', { method: 'GET' });
+    } catch (err) {
+      if (err.status === 404) {
+        return { mode: 'standalone', active_leases: 0, reclaimed_leases: 0, online_workers: 0, workers: [] };
+      }
+      throw err;
+    }
+  }
+
+  /**
    * GET /api/urls
    * Paginated, sorted, and filtered list of discovered URLs.
    * @param {Object} [params]

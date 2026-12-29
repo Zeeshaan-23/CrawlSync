@@ -184,6 +184,85 @@ const Components = {
   },
 
   /**
+   * Render Execution Mode Badge (Standalone vs Coordinator).
+   * @param {string} mode 'standalone' | 'coordinator'
+   * @returns {string} HTML string
+   */
+  renderModeBadge(mode = 'standalone') {
+    const raw = (mode || 'standalone').toLowerCase();
+    const isCoordinator = raw === 'coordinator';
+    const badgeClass = isCoordinator ? 'badge-completed' : 'badge-idle';
+    const label = isCoordinator ? 'Coordinator' : 'Standalone';
+    const safeLabel = this.escapeHTML(label);
+
+    return `
+      <span class="state-badge ${badgeClass}" title="Execution mode: ${safeLabel}">
+        <span class="badge-dot"></span>
+        <span class="badge-text">${safeLabel}</span>
+      </span>
+    `;
+  },
+
+  /**
+   * Render a single distributed Cluster Worker table row (XSS-safe).
+   * @param {Object} worker WorkerNodeStatus
+   * @returns {string} HTML string
+   */
+  renderClusterWorkerRow(worker) {
+    const safeID = this.escapeHTML(worker && worker.worker_id ? worker.worker_id : '--');
+    const rawStatus = worker && worker.status ? String(worker.status).toLowerCase() : 'offline';
+    const safeStatus = this.escapeHTML(rawStatus);
+
+    let badgeClass = 'badge-idle';
+    let label = safeStatus;
+    switch (rawStatus) {
+      case 'online':
+        badgeClass = 'badge-running';
+        label = 'Online';
+        break;
+      case 'draining':
+        badgeClass = 'badge-paused';
+        label = 'Draining';
+        break;
+      case 'stale':
+        badgeClass = 'badge-url-failed';
+        label = 'Stale';
+        break;
+      case 'offline':
+        badgeClass = 'badge-stopped';
+        label = 'Offline';
+        break;
+      default:
+        badgeClass = 'badge-idle';
+        label = safeStatus || 'Unknown';
+        break;
+    }
+
+    const concurrency = this.formatNumber(worker && worker.concurrency ? worker.concurrency : 0);
+    const heartbeatAge = this.formatDuration(worker && worker.heartbeat_age_ms !== undefined ? worker.heartbeat_age_ms : 0);
+    const activeLeases = this.formatNumber(worker && worker.active_leases ? worker.active_leases : 0);
+    const completed = this.formatNumber(worker && worker.completed_count ? worker.completed_count : 0);
+    const failed = this.formatNumber(worker && worker.failed_count ? worker.failed_count : 0);
+
+    return `
+      <tr>
+        <td class="cluster-worker-id" title="${safeID}">${safeID}</td>
+        <td>
+          <span class="state-badge ${badgeClass}" title="Worker status: ${label}">
+            <span class="badge-dot"></span>
+            <span class="badge-text">${label}</span>
+          </span>
+        </td>
+        <td class="cluster-num-cell">${concurrency}</td>
+        <td class="cluster-num-cell">${this.escapeHTML(heartbeatAge)}</td>
+        <td class="cluster-num-cell">${activeLeases}</td>
+        <td class="cluster-num-cell">${completed}</td>
+        <td class="cluster-num-cell">${failed}</td>
+      </tr>
+    `;
+  },
+
+  /**
    * Render a single Worker Pool Card.
    * @param {Object} worker { id, state, current_url, updated_at }
    * @returns {string} HTML string

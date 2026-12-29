@@ -32,6 +32,13 @@ class DashboardController {
         failed: 0
       },
       workers: [],
+      cluster: {
+        mode: 'standalone',
+        active_leases: 0,
+        reclaimed_leases: 0,
+        online_workers: 0,
+        workers: []
+      },
       urlQuery: {
         limit: 20,
         offset: 0,
@@ -75,6 +82,7 @@ class DashboardController {
       connectionBadge: document.getElementById('connection-status-badge'),
       connectionText: document.getElementById('connection-status-text'),
       crawlerStateBadge: document.getElementById('header-state-badge'),
+      headerModeBadge: document.getElementById('header-mode-badge'),
       headerSessionID: document.getElementById('header-session-id'),
       headerSeedURL: document.getElementById('header-seed-url'),
       headerLastUpdated: document.getElementById('header-last-updated'),
@@ -113,6 +121,14 @@ class DashboardController {
       // Worker Pool Monitor
       workerCountBadge: document.getElementById('worker-count-badge'),
       workerGrid: document.getElementById('worker-cards-grid'),
+
+      // Cluster Nodes (Coordinator Mode Only)
+      navCluster: document.getElementById('nav-cluster'),
+      sectionCluster: document.getElementById('section-cluster'),
+      clusterActiveWorkers: document.getElementById('cluster-active-workers'),
+      clusterInflightLeases: document.getElementById('cluster-inflight-leases'),
+      clusterReclaimedLeases: document.getElementById('cluster-reclaimed-leases'),
+      clusterWorkersTbody: document.getElementById('cluster-workers-tbody'),
 
       // URL Explorer
       urlFilterStatus: document.getElementById('filter-url-status'),
@@ -279,9 +295,21 @@ class DashboardController {
    */
   async refreshAll() {
     try {
-      // 1. Fetch crawler status
-      const statusData = await this.api.getStatus();
+      // 1. Fetch crawler status and cluster status in parallel (workers appear even when IDLE)
+      const [statusData, clusterData] = await Promise.all([
+        this.api.getStatus(),
+        this.api.getClusterStatus().catch(() => null)
+      ]);
       this.state.status = statusData;
+      if (clusterData) {
+        this.state.cluster = {
+          mode: clusterData.mode || 'standalone',
+          active_leases: clusterData.active_leases || 0,
+          reclaimed_leases: clusterData.reclaimed_leases || 0,
+          online_workers: clusterData.online_workers || 0,
+          workers: Array.isArray(clusterData.workers) ? clusterData.workers : []
+        };
+      }
 
       // 2. Fetch stats and workers if session is active or recently ran
       const hasActiveSession = statusData.state !== 'IDLE';
@@ -348,6 +376,7 @@ class DashboardController {
     this._renderProgressAndDetails();
     this._renderChart();
     this._renderWorkers();
+    this._renderCluster();
     this._renderURLTable();
   }
 
@@ -595,6 +624,67 @@ class DashboardController {
       html += Components.renderWorkerCard(w);
     }
     this.dom.workerGrid.innerHTML = html;
+  }
+
+  /**
+   * Render Mode Badge and mode-gated Cluster telemetry section.
+   * @private
+   */
+  _renderCluster() {
+    const cluster = this.state.cluster || { mode: 'standalone', active_leases: 0, reclaimed_leases: 0, online_workers: 0, workers: [] };
+    const mode = String(cluster.mode || 'standalone').toLowerCase();
+    const isCoordinator = mode === 'coordinator';
+
+    if (this.dom.headerModeBadge) {
+      this.dom.headerModeBadge.innerHTML = Components.renderModeBadge(mode);
+    }
+
+    if (this.dom.navCluster) {
+      this.dom.navCluster.hidden = !isCoordinator;
+      if (!isCoordinator) {
+        this.dom.navCluster.classList.remove('active');
+      }
+    }
+
+    if (this.dom.sectionCluster) {
+      this.dom.sectionCluster.hidden = !isCoordinator;
+    }
+
+    if (!isCoordinator) {
+      return;
+    }
+
+    const workers = Array.isArray(cluster.workers) ? cluster.workers : [];
+    const activeWorkers = cluster.online_workers !== undefined
+      ? cluster.online_workers
+      : workers.filter(w => w.status === 'online' || w.status === 'draining').length;
+
+    if (this.dom.clusterActiveWorkers) {
+      this.dom.clusterActiveWorkers.textContent = Components.formatNumber(activeWorkers);
+    }
+    if (this.dom.clusterInflightLeases) {
+      this.dom.clusterInflightLeases.textContent = Components.formatNumber(cluster.active_leases || 0);
+    }
+    if (this.dom.clusterReclaimedLeases) {
+      this.dom.clusterReclaimedLeases.textContent = Components.formatNumber(cluster.reclaimed_leases || 0);
+    }
+
+    if (!this.dom.clusterWorkersTbody) return;
+
+    if (workers.length === 0) {
+      this.dom.clusterWorkersTbody.innerHTML = `
+        <tr>
+          <td colspan="7" class="table-empty-cell">No worker nodes registered yet</td>
+        </tr>
+      `;
+      return;
+    }
+
+    let html = '';
+    for (const w of workers) {
+      html += Components.renderClusterWorkerRow(w);
+    }
+    this.dom.clusterWorkersTbody.innerHTML = html;
   }
 
   /**

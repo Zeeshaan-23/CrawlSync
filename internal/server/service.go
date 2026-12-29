@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"crawlsync/internal/cluster"
 	"crawlsync/internal/controller"
 	"crawlsync/internal/state"
 	"crawlsync/internal/urlmanager"
@@ -47,8 +48,9 @@ type ServiceOptions struct {
 	DefaultCheckpointInterval time.Duration
 	DefaultRespectRobots      *bool          // Defaults to true when nil
 	DefaultDomainDelay        *time.Duration // Defaults to 500ms when nil
-	DefaultMaxRetries         *int           // Defaults to 3 when nil
-	AllowLocal                bool           // Operator-controlled: controls access to localhost/private networks (SSRF defense)
+	DefaultMaxRetries         *int                 // Defaults to 3 when nil
+	AllowLocal                bool                 // Operator-controlled: controls access to localhost/private networks (SSRF defense)
+	Coordinator               *cluster.Coordinator // Optional distributed coordinator; nil runs standalone Controller
 }
 
 // StartCrawlRequest contains internal/service parameters to start or resume a crawl.
@@ -118,13 +120,31 @@ type URLStore interface {
 
 var _ URLStore = (*urlmanager.Manager)(nil)
 
-// CrawlerService orchestrates CrawlSync sessions, managing the active Controller and URL Manager
+// crawlRunner abstracts standalone (*controller.Controller) and distributed
+// (*cluster.SessionRunner) session runners behind the same 8-method lifecycle contract.
+type crawlRunner interface {
+	Run(ctx context.Context) error
+	Pause() error
+	Resume() error
+	Stop() error
+	CreateCheckpoint() (*state.Checkpoint, error)
+	SessionID() string
+	CumulativeElapsed() time.Duration
+	GetWorkerStates() []controller.WorkerInfo
+}
+
+var (
+	_ crawlRunner = (*controller.Controller)(nil)
+	_ crawlRunner = (*cluster.SessionRunner)(nil)
+)
+
+// CrawlerService orchestrates CrawlSync sessions, managing the active crawlRunner and URL Manager
 // behind a strictly synchronized, deadlock-free state machine.
 //
 // OS CONCEPT - CONCURRENCY ISOLATION & MONITOR PATTERN:
 // The service acts as an application-level monitor. The service mutex protects the lifecycle
 // state machine, active session pointers, and generation IDs. Mutexes are NEVER held during
-// blocking Controller calls (e.g. Stop, CreateCheckpoint, or Run wait) to prevent lock inversion.
+// blocking crawlRunner calls (e.g. Stop, CreateCheckpoint, or Run wait) to prevent lock inversion.
 type CrawlerService struct {
 	options ServiceOptions
 
@@ -132,7 +152,7 @@ type CrawlerService struct {
 	state            LifecycleState
 	activeSessionID  string
 	activeConfig     controller.Config
-	activeController *controller.Controller
+	activeController crawlRunner
 	activeManager    URLStore
 	sessionDoneChan  chan struct{}
 	lastRunError     error
@@ -222,7 +242,7 @@ func (s *CrawlerService) startSessionInternal(req StartCrawlRequest, pauseOnStar
 
 	var (
 		mgr        *urlmanager.Manager
-		ctrl       *controller.Controller
+		ctrl       crawlRunner
 		sessID     string
 		startURL   string
 		isResumed  bool
@@ -390,9 +410,16 @@ func (s *CrawlerService) startSessionInternal(req StartCrawlRequest, pauseOnStar
 	}
 
 	var err error
-	ctrl, err = controller.NewController(cfg, mgr)
-	if err != nil {
-		return nil, fmt.Errorf("failed creating controller: %w", err)
+	if s.options.Coordinator != nil {
+		ctrl, err = s.options.Coordinator.AttachSession(cfg, mgr)
+		if err != nil {
+			return nil, fmt.Errorf("failed attaching coordinator session: %w", err)
+		}
+	} else {
+		ctrl, err = controller.NewController(cfg, mgr)
+		if err != nil {
+			return nil, fmt.Errorf("failed creating controller: %w", err)
+		}
 	}
 
 	// 5. Update service state
@@ -436,8 +463,8 @@ func (s *CrawlerService) startSessionInternal(req StartCrawlRequest, pauseOnStar
 	return info, nil
 }
 
-// superviseSession runs the Controller event loop in the background and safely records termination.
-func (s *CrawlerService) superviseSession(ctrl *controller.Controller, ctx context.Context, sessID string, doneChan chan struct{}) {
+// superviseSession runs the crawlRunner event loop in the background and safely records termination.
+func (s *CrawlerService) superviseSession(ctrl crawlRunner, ctx context.Context, sessID string, doneChan chan struct{}) {
 	runErr := ctrl.Run(ctx)
 
 	s.mu.Lock()
@@ -715,6 +742,19 @@ func (s *CrawlerService) GetSessionInfo() (*CrawlSessionInfo, error) {
 		CheckpointInterval: s.activeConfig.CheckpointInterval,
 		IsResumed:          s.activeConfig.IsResumed,
 	}, nil
+}
+
+// ClusterStatus returns the coordinator lease and worker fleet status, or a standalone
+// status snapshot when no Coordinator is configured.
+// s.options is immutable after construction, so s.mu is never held across Coordinator calls.
+func (s *CrawlerService) ClusterStatus() cluster.ClusterStatus {
+	if s.options.Coordinator == nil {
+		return cluster.ClusterStatus{
+			Mode:    "standalone",
+			Workers: []cluster.WorkerNodeStatus{},
+		}
+	}
+	return s.options.Coordinator.ClusterStatus()
 }
 
 // Shutdown gracefully stops any active crawl session.

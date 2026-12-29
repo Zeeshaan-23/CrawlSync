@@ -14,15 +14,18 @@ import (
 	"strings"
 	"time"
 
+	"crawlsync/internal/cluster"
 	"crawlsync/web"
 )
 
 // HandlerConfig configures the HTTP router and API endpoints.
 type HandlerConfig struct {
-	Service     *CrawlerService
-	CORSOrigins []string
-	StaticFS    fs.FS  // Optional custom filesystem for dashboard assets (defaults to embedded web.Files())
-	StaticDir   string // Optional on-disk directory for live frontend development
+	Service      *CrawlerService
+	Coordinator  *cluster.Coordinator // Optional distributed coordinator; enables worker/task endpoints when non-nil
+	ClusterToken string               // Optional bearer token protecting worker/task endpoints in coordinator mode
+	CORSOrigins  []string
+	StaticFS     fs.FS  // Optional custom filesystem for dashboard assets (defaults to embedded web.Files())
+	StaticDir    string // Optional on-disk directory for live frontend development
 }
 
 // apiHandler encapsulates endpoint handlers bound to the CrawlerService.
@@ -48,6 +51,20 @@ func NewHandler(cfg HandlerConfig) http.Handler {
 	mux.HandleFunc("GET /api/urls", h.handleURLList)
 	mux.HandleFunc("GET /api/urls/{id}", h.handleURLDetail)
 
+	// Cluster API routes (status is always mounted unauthenticated; worker/task routes require Coordinator)
+	ch := &clusterHandler{
+		service:     cfg.Service,
+		coordinator: cfg.Coordinator,
+	}
+	mux.HandleFunc("GET /api/cluster/status", ch.handleClusterStatus)
+	if cfg.Coordinator != nil {
+		mux.HandleFunc("POST /api/cluster/workers/register", requireClusterAuth(cfg.ClusterToken, ch.handleClusterWorkerRegister))
+		mux.HandleFunc("POST /api/cluster/workers/{id}/heartbeat", requireClusterAuth(cfg.ClusterToken, ch.handleClusterWorkerHeartbeat))
+		mux.HandleFunc("POST /api/cluster/tasks/claim", requireClusterAuth(cfg.ClusterToken, ch.handleClusterTaskClaim))
+		mux.HandleFunc("POST /api/cluster/tasks/{leaseId}/ack", requireClusterAuth(cfg.ClusterToken, ch.handleClusterTaskAck))
+		mux.HandleFunc("POST /api/cluster/tasks/{leaseId}/nack", requireClusterAuth(cfg.ClusterToken, ch.handleClusterTaskNack))
+	}
+
 	// 2. Register static dashboard handler at "GET /"
 	staticHandler := createStaticHandler(cfg)
 	mux.Handle("GET /", staticHandler)
@@ -56,11 +73,13 @@ func NewHandler(cfg HandlerConfig) http.Handler {
 }
 
 var postOnlyAPIRoutes = map[string]bool{
-	"/api/crawl/start":      true,
-	"/api/crawl/pause":      true,
-	"/api/crawl/resume":     true,
-	"/api/crawl/stop":       true,
-	"/api/crawl/checkpoint": true,
+	"/api/crawl/start":             true,
+	"/api/crawl/pause":             true,
+	"/api/crawl/resume":            true,
+	"/api/crawl/stop":              true,
+	"/api/crawl/checkpoint":        true,
+	"/api/cluster/workers/register": true,
+	"/api/cluster/tasks/claim":     true,
 }
 
 // createStaticHandler builds a safe file server serving the CrawlSync dashboard.
@@ -97,8 +116,8 @@ func createStaticHandler(cfg HandlerConfig) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cleanPath := path.Clean(r.URL.Path)
 
-		// 1. If an exact POST-only API route was hit via GET, return 405 Method Not Allowed
-		if postOnlyAPIRoutes[cleanPath] {
+		// 1. If a POST-only API route was hit via GET, return 405 Method Not Allowed
+		if postOnlyAPIRoutes[cleanPath] || (cfg.Coordinator != nil && isDynamicClusterPostRoute(cleanPath)) {
 			w.Header().Set("Allow", "POST")
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -174,6 +193,27 @@ const maxRequestBodyBytes = 1024 * 1024 // 1 MB limit
 
 // decodeJSONBody decodes JSON strictly: enforces 1MB cap, disallows unknown fields, and rejects multiple JSON values.
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	return decodeJSONBodyWithLimit(w, r, dst, maxRequestBodyBytes)
+}
+
+func formatMaxBodyError(maxBytes int64) string {
+	const (
+		kib = 1024
+		mib = 1024 * 1024
+	)
+	switch {
+	case maxBytes >= mib && maxBytes%mib == 0:
+		return fmt.Sprintf("Request body exceeds %dMB limit", maxBytes/mib)
+	case maxBytes >= kib && maxBytes%kib == 0:
+		return fmt.Sprintf("Request body exceeds %dKB limit", maxBytes/kib)
+	default:
+		return fmt.Sprintf("Request body exceeds %d-byte limit", maxBytes)
+	}
+}
+
+// decodeJSONBodyWithLimit decodes JSON strictly: enforces maxBytes cap, disallows unknown fields,
+// and rejects multiple JSON values.
+func decodeJSONBodyWithLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
 	ct := r.Header.Get("Content-Type")
 	if ct != "" && !strings.HasPrefix(strings.ToLower(ct), "application/json") {
 		return &httpError{
@@ -183,7 +223,7 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 		}
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 
@@ -193,7 +233,7 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 			return &httpError{
 				statusCode: http.StatusRequestEntityTooLarge,
 				code:       "PAYLOAD_TOO_LARGE",
-				message:    "Request body exceeds 1MB limit",
+				message:    formatMaxBodyError(maxBytes),
 			}
 		}
 		var unmarshalErr *json.UnmarshalTypeError

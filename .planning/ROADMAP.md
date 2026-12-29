@@ -16,7 +16,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 2: RFC 9309 robots.txt Compliance** - Fetch, cache, and enforce per-host `robots.txt` Allow/Disallow rules and `Crawl-delay` directives (completed 2026-12-14)
 - [x] **Phase 3: Per-Domain Rate Limiting & Retry/Backoff Scheduler** - Replace flat job queues with a non-blocking `HostFrontier` for per-domain pacing and checkpointed retries (completed 2026-12-19)
 - [x] **Phase 4: Distributed Interfaces & Storage Decoupling** - Extract `Frontier`, `URLStore`, and `SessionStore` interfaces and shard downloaded HTML storage by hash prefix (completed 2026-12-29)
-- [ ] **Phase 5: Distributed Crawling Architecture** - Scale out to a host-partitioned Coordinator and stateless Worker topology with leases and cluster observability
+- [x] **Phase 5: Distributed Crawling Architecture** - Scale out to a host-partitioned Coordinator and stateless Worker topology with leases and cluster observability (completed 2026-12-29)
 
 ## Phase Details
 
@@ -119,8 +119,21 @@ Plans:
   2. Stateless Worker nodes claim leased crawl tasks (`ACK`/`NACK`) with heartbeats so crashed or disconnected workers have their in-flight URLs safely reclaimed and rescheduled.
   3. Shared or partitioned `RobotsCache` and atomic push-time URL deduplication prevent duplicate crawls and `/robots.txt` stampedes across worker nodes.
   4. The monitoring dashboard displays cluster-wide crawl progress, active worker nodes/heartbeats, and per-domain politeness and retry state.
-**Plans**: TBD (not yet planned)
+**Plans**: 4 plans
 **UI hint**: yes
+
+Plans:
+**Wave 1**
+- [x] 05-01-PLAN.md — Core non-breaking prerequisites (`MarkPending`, `NormalizeHostKey`, `FetchResult.ContentType`) (`DIST-01`)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 05-02-PLAN.md — Pure Go `internal/cluster/` package (DTOs, bearer auth, `Coordinator`, `SessionRunner`, `Worker`) (`DIST-01`)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 05-03-PLAN.md — `internal/server` `crawlRunner` seam, `/api/cluster/*` handlers, bearer middleware, and fail-closed bind (`DIST-01`)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 05-04-PLAN.md — Single-binary `-mode` CLI, matte graphite Cluster UI panel, and multi-process E2E suite (`DIST-01`)
 
 ## Progress
 
@@ -133,4 +146,4 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5
 | 2. RFC 9309 robots.txt Compliance | 5/5 | Complete    | 2026-12-14 |
 | 3. Per-Domain Rate Limiting & Retry/Backoff Scheduler | 7/7 | Complete    | 2026-12-19 |
 | 4. Distributed Interfaces & Storage Decoupling | 3/3 | Complete    | 2026-12-29 |
-| 5. Distributed Crawling Architecture | 0/TBD | Not started | - |
+| 5. Distributed Crawling Architecture | 4/4 | Complete    | 2026-12-29 |

@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"crawlsync/internal/cluster"
 )
 
 // Default server configuration parameters
@@ -35,6 +37,8 @@ type ServerConfig struct {
 	Port                   int
 	EphemeralPort          bool // If true, allows binding to port 0 (OS allocates an available local port for testing)
 	Service                *CrawlerService
+	Coordinator            *cluster.Coordinator // Optional distributed coordinator; enables cluster routes and fail-closed bind check
+	ClusterToken           string               // Optional bearer token protecting cluster worker/task routes
 	CORSOrigins            []string
 	StaticFS               fs.FS                           // Optional custom static filesystem
 	StaticDir              string                          // Optional on-disk directory for dashboard assets
@@ -127,18 +131,25 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		maxHeaderBytes = DefaultMaxHeaderBytes
 	}
 
-	// Security check: Warn operator if binding beyond loopback addresses
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+	// Security check: Fail closed in coordinator mode when binding beyond loopback without a token.
+	// Standalone mode preserves warning-only backward compatibility.
+	if cfg.Coordinator != nil {
+		if err := cluster.ValidateCoordinatorBind(host, cfg.ClusterToken); err != nil {
+			return nil, err
+		}
+	} else if host != "127.0.0.1" && host != "localhost" && host != "::1" {
 		log.Printf("[HTTP Server SECURITY NOTICE] Server configured to bind on %s. "+
 			"Exposing the API beyond localhost without access control or reverse proxy authentication "+
 			"is insecure.", host)
 	}
 
 	handler := NewHandler(HandlerConfig{
-		Service:     cfg.Service,
-		CORSOrigins: cfg.CORSOrigins,
-		StaticFS:    cfg.StaticFS,
-		StaticDir:   cfg.StaticDir,
+		Service:      cfg.Service,
+		Coordinator:  cfg.Coordinator,
+		ClusterToken: cfg.ClusterToken,
+		CORSOrigins:  cfg.CORSOrigins,
+		StaticFS:     cfg.StaticFS,
+		StaticDir:    cfg.StaticDir,
 	})
 	if cfg.HandlerWrapper != nil {
 		handler = cfg.HandlerWrapper(handler)

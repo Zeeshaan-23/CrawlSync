@@ -29,7 +29,7 @@ Requirements for completing the single-node polite/resilient crawler and transit
 - [x] **PREP-01**: Extract `Frontier`, `URLStore`, and `SessionStore` interfaces so single-node in-memory state can swap cleanly to distributed storage without rewriting `WorkerPool`/`Fetcher`
 - [x] **PREP-02**: Shard downloaded HTML storage (`data/pages/`) by hash prefix to avoid flat-directory filesystem bottlenecks at scale
 - [x] **PERF-01**: Incremental `O(1)` status counters in `URLManager.GetStats()`, `O(1)` sequence lookup for `GetBySequence`, and non-scanning `MaxPages` checks in `Controller.scheduleDiscoveredLinks` (promoted from v2 ahead of Phase 5)
-- [ ] **DIST-01**: Host-partitioned distributed frontier, Coordinator + stateless Worker nodes, task leases (`ACK`/`NACK`) with heartbeats, shared/partitioned `RobotsCache` and deduplication, and cluster observability in dashboard (exact topology finalized in Phase 5 discussion)
+- [x] **DIST-01**: Host-partitioned distributed frontier, Coordinator + stateless Worker nodes, task leases (`ACK`/`NACK`) with heartbeats, shared/partitioned `RobotsCache` and deduplication, and cluster observability in dashboard (exact topology finalized in Phase 5 discussion)
 
 ## v2 Requirements
 
@@ -68,7 +68,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | PREP-01 | Phase 4 | Complete |
 | PREP-02 | Phase 4 | Complete |
 | PERF-01 | Phase 4 | Complete |
-| DIST-01 | Phase 5 | Pending |
+| DIST-01 | Phase 5 | Complete |
 
 **Coverage:**
 - v1 requirements: 12 total

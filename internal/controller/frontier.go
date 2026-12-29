@@ -13,9 +13,9 @@ import (
 
 const defaultMaxTrackedHosts = 4096
 
-// normalizeHostKey extracts a scheme-agnostic, lowercased host[:port] key from rawURL,
+// NormalizeHostKey extracts a scheme-agnostic, lowercased host[:port] key from rawURL,
 // stripping default ports (:80 for http, :443 for https) while preserving non-default ports.
-func normalizeHostKey(rawURL string) string {
+func NormalizeHostKey(rawURL string) string {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return ""
@@ -32,6 +32,11 @@ func normalizeHostKey(rawURL string) string {
 		host = strings.TrimSuffix(host, ":443")
 	}
 	return host
+}
+
+// normalizeHostKey delegates to NormalizeHostKey for internal callers.
+func normalizeHostKey(rawURL string) string {
+	return NormalizeHostKey(rawURL)
 }
 
 type retryEntry struct {

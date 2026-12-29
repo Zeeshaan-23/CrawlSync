@@ -1080,3 +1080,99 @@ func TestValidateSavedPath_ShardedAndSecurity(t *testing.T) {
 		}
 	})
 }
+
+func TestURLManager_MarkPending(t *testing.T) {
+	mgr := NewManager()
+
+	_, inProgURL, err := mgr.TrySchedule("https://example.com/in-progress", 0)
+	if err != nil {
+		t.Fatalf("TrySchedule inProgURL failed: %v", err)
+	}
+	_, retryingURL, err := mgr.TrySchedule("https://example.com/retrying", 1)
+	if err != nil {
+		t.Fatalf("TrySchedule retryingURL failed: %v", err)
+	}
+	_, robotsURL, err := mgr.TrySchedule("https://example.com/robots", 1)
+	if err != nil {
+		t.Fatalf("TrySchedule robotsURL failed: %v", err)
+	}
+	assertStatsParity(t, "initial schedule", mgr)
+
+	// 1. in_progress -> pending
+	if err := mgr.MarkInProgress(inProgURL); err != nil {
+		t.Fatalf("MarkInProgress failed: %v", err)
+	}
+	beforeInProg := time.Now()
+	if err := mgr.MarkPending(inProgURL); err != nil {
+		t.Fatalf("MarkPending(inProgURL) failed: %v", err)
+	}
+	gotInProg, ok := mgr.GetStatus(inProgURL)
+	if !ok {
+		t.Fatal("inProgURL missing after MarkPending")
+	}
+	if gotInProg.Status != StatusPending || gotInProg.NextRetryAt != nil {
+		t.Fatalf("inProgURL mismatch: %+v", gotInProg)
+	}
+	if gotInProg.UpdatedAt.Before(beforeInProg) {
+		t.Fatalf("expected UpdatedAt >= %v, got %v", beforeInProg, gotInProg.UpdatedAt)
+	}
+	assertStatsParity(t, "in_progress -> pending", mgr)
+	if s := mgr.GetStats(); s.InProgress != 0 || s.Pending != 3 {
+		t.Fatalf("unexpected stats after in_progress -> pending: %+v", s)
+	}
+
+	// 2. retrying -> pending preserves RetryCount and ErrorMessage, clears NextRetryAt
+	retryErr := errors.New("retryable HTTP status 503")
+	retryAt := time.Now().UTC().Add(30 * time.Second)
+	if err := mgr.MarkRetrying(retryingURL, 503, retryErr, 2, retryAt); err != nil {
+		t.Fatalf("MarkRetrying failed: %v", err)
+	}
+	assertStatsParity(t, "before retrying -> pending", mgr)
+	if err := mgr.MarkPending(retryingURL); err != nil {
+		t.Fatalf("MarkPending(retryingURL) failed: %v", err)
+	}
+	gotRetry, ok := mgr.GetStatus(retryingURL)
+	if !ok {
+		t.Fatal("retryingURL missing after MarkPending")
+	}
+	if gotRetry.Status != StatusPending || gotRetry.NextRetryAt != nil || gotRetry.RetryCount != 2 || gotRetry.ErrorMessage != retryErr.Error() {
+		t.Fatalf("retryingURL mismatch after MarkPending: %+v", gotRetry)
+	}
+	assertStatsParity(t, "retrying -> pending", mgr)
+	if s := mgr.GetStats(); s.Retrying != 0 || s.Pending != 3 {
+		t.Fatalf("unexpected stats after retrying -> pending: %+v", s)
+	}
+
+	// 3. unknown URL returns error without altering Stats
+	statsBeforeMissing := mgr.GetStats()
+	if err := mgr.MarkPending("https://example.com/unknown"); err == nil || !strings.Contains(err.Error(), "url not found") {
+		t.Fatalf("expected url not found error, got %v", err)
+	}
+	if got := mgr.GetStats(); got != statsBeforeMissing {
+		t.Fatalf("stats changed on missing URL: got %+v want %+v", got, statsBeforeMissing)
+	}
+	assertStatsParity(t, "after unknown URL error", mgr)
+
+	// 4. robots-blocked failed -> pending decrements RobotsBlocked and Failed cleanly
+	robotsErr := fmt.Errorf("%s: disallow /robots", RobotsBlockedErrorPrefix)
+	if err := mgr.MarkFailed(robotsURL, 0, robotsErr); err != nil {
+		t.Fatalf("MarkFailed(robotsURL) failed: %v", err)
+	}
+	if s := mgr.GetStats(); s.Failed != 1 || s.RobotsBlocked != 1 {
+		t.Fatalf("expected Failed=1 RobotsBlocked=1 before MarkPending, got %+v", s)
+	}
+	if err := mgr.MarkPending(robotsURL); err != nil {
+		t.Fatalf("MarkPending(robotsURL) failed: %v", err)
+	}
+	gotRobots, ok := mgr.GetStatus(robotsURL)
+	if !ok {
+		t.Fatal("robotsURL missing after MarkPending")
+	}
+	if gotRobots.Status != StatusPending || gotRobots.NextRetryAt != nil || gotRobots.ErrorMessage != robotsErr.Error() {
+		t.Fatalf("robotsURL mismatch after MarkPending: %+v", gotRobots)
+	}
+	assertStatsParity(t, "robots failed -> pending", mgr)
+	if s := mgr.GetStats(); s.Failed != 0 || s.RobotsBlocked != 0 || s.Pending != 3 {
+		t.Fatalf("expected Failed=0 RobotsBlocked=0 Pending=3 after MarkPending, got %+v", s)
+	}
+}

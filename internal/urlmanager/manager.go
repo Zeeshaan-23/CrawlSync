@@ -176,6 +176,24 @@ func (m *Manager) MarkInProgress(normURL string) error {
 	return nil
 }
 
+// MarkPending transitions a URL back to pending state, clearing any scheduled retry
+// timestamp while preserving RetryCount and ErrorMessage.
+func (m *Manager) MarkPending(normURL string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	item, exists := m.urls[normURL]
+	if !exists {
+		return fmt.Errorf("url not found: %s", normURL)
+	}
+	applyStatusDelta(&m.stats, item.Status, item.ErrorMessage, -1)
+	item.Status = StatusPending
+	item.NextRetryAt = nil
+	item.UpdatedAt = time.Now()
+	applyStatusDelta(&m.stats, item.Status, item.ErrorMessage, 1)
+	return nil
+}
+
 // MarkCompleted transitions a URL to completed state and records HTTP status code.
 // Rule 1: A URL is marked completed ONLY after its HTML has been written to disk.
 func (m *Manager) MarkCompleted(normURL string, statusCode int) error {

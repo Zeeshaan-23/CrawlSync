@@ -31,6 +31,7 @@ const (
 type FetchResult struct {
 	URL           string
 	StatusCode    int
+	ContentType   string
 	Body          []byte
 	Size          int64
 	Duration      time.Duration
@@ -287,6 +288,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) FetchResult {
 
 	// Verify Content-Type is HTML
 	contentType := resp.Header.Get("Content-Type")
+	res.ContentType = contentType
 	if !isHTMLContentType(contentType) {
 		res.Duration = time.Since(start)
 		res.Error = fmt.Errorf("rejected non-HTML Content-Type: %s", contentType)

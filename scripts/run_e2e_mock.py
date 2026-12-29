@@ -23,9 +23,11 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 def find_free_port() -> int:
@@ -526,6 +528,315 @@ def check_server_pause_resume(binary: str, root_dir: str, work_dir: str) -> None
         stop_process(mock_proc)
 
 
+def check_coordinator_fail_closed(binary: str, work_dir: str) -> None:
+    print("[5a/5] Verifying coordinator fail-closed on non-loopback bind without token...")
+    bad_port = find_free_port()
+    env = os.environ.copy()
+    env.pop("CRAWLSYNC_CLUSTER_TOKEN", None)
+    res = subprocess.run(
+        [
+            binary,
+            "-mode", "coordinator",
+            "-host", "0.0.0.0",
+            "-port", str(bad_port),
+            "-dir", os.path.join(work_dir, "fc_pages"),
+            "-checkpoint-dir", os.path.join(work_dir, "fc_cp"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=env,
+    )
+    combined = (res.stdout or "") + "\n" + (res.stderr or "")
+    assert res.returncode != 0, (
+        f"Expected coordinator on 0.0.0.0 without token to exit non-zero, got 0:\n{combined}"
+    )
+    assert "token" in combined.lower(), (
+        f"Expected config error mentioning token, got:\n{combined}"
+    )
+    print("  PASS: Coordinator refused non-loopback bind without cluster token")
+
+
+def check_distributed_cluster(binary: str, work_dir: str) -> None:
+    check_coordinator_fail_closed(binary, work_dir)
+    print("[5b/5] Running distributed cluster E2E (1 Coordinator + 2 Workers + crash reclaim)...")
+
+    api_port = find_free_port()
+    pages_dir = os.path.join(work_dir, "dist_pages")
+    cp_dir = os.path.join(work_dir, "dist_cp")
+    os.makedirs(pages_dir, exist_ok=True)
+    os.makedirs(cp_dir, exist_ok=True)
+
+    lock = threading.Lock()
+    events: list[tuple[float, str, str, int]] = []
+    slow_started = threading.Event()
+    slow_release = threading.Event()
+    slow_hits = 0
+
+    paced_paths = [f"/p{i}.html" for i in range(1, 7)]
+    all_expected_paths = ["/", *paced_paths, "/slow.html"]
+
+    class TrackingHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def _send(self, code: int, content_type: str, body_str: str) -> None:
+            body = body_str.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+        def do_GET(self) -> None:
+            nonlocal slow_hits
+            path = self.path.split("?", 1)[0]
+            ts = time.monotonic()
+            client_port = self.client_address[1] if self.client_address else 0
+            is_first_slow = False
+
+            with lock:
+                events.append((ts, self.command, path, client_port))
+                if path == "/slow.html":
+                    slow_hits += 1
+                    is_first_slow = slow_hits == 1
+
+            self.close_connection = True
+
+            if path == "/robots.txt":
+                self._send(200, "text/plain; charset=utf-8", "User-agent: *\nAllow: /\nDisallow: /blocked.html\n")
+                return
+
+            if path == "/":
+                links = "".join(f'<li><a href="{p}">{p}</a></li>' for p in [*paced_paths, "/slow.html", "/blocked.html"])
+                html = f"<!DOCTYPE html><html><body><h1>Cluster Seed</h1><ul>{links}</ul></body></html>"
+                self._send(200, "text/html; charset=utf-8", html)
+                return
+
+            if path == "/slow.html":
+                if is_first_slow:
+                    slow_started.set()
+                    slow_release.wait(timeout=2.5)
+                else:
+                    time.sleep(0.05)
+                self._send(200, "text/html; charset=utf-8", "<!DOCTYPE html><html><body><h1>Slow Page</h1></body></html>")
+                return
+
+            if path in paced_paths:
+                self._send(200, "text/html; charset=utf-8", f"<!DOCTYPE html><html><body><h1>{path}</h1></body></html>")
+                return
+
+            if path == "/blocked.html":
+                self._send(200, "text/html; charset=utf-8", "<!DOCTYPE html><html><body><h1>Blocked</h1></body></html>")
+                return
+
+            self._send(404, "text/html; charset=utf-8", "<!DOCTYPE html><html><body><h1>404</h1></body></html>")
+
+    mock_server = ThreadingHTTPServer(("127.0.0.1", 0), TrackingHandler)
+    site_port = mock_server.server_address[1]
+    mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
+    mock_thread.start()
+
+    log_files: list = []
+    coord_proc: subprocess.Popen | None = None
+    worker_procs: dict[str, subprocess.Popen] = {}
+
+    def open_log(name: str):
+        fh = open(os.path.join(work_dir, f"{name}.log"), "w", encoding="utf-8", errors="replace")
+        log_files.append(fh)
+        return fh
+
+    def read_logs() -> str:
+        chunks = []
+        for name in ("coordinator", "worker-1", "worker-2"):
+            log_path = os.path.join(work_dir, f"{name}.log")
+            if os.path.isfile(log_path):
+                with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read().strip()
+                if content:
+                    chunks.append(f"--- {name}.log ---\n{content[-1500:]}")
+        return "\n".join(chunks)
+
+    try:
+        base_api = f"http://127.0.0.1:{api_port}"
+        coord_log = open_log("coordinator")
+        coord_proc = subprocess.Popen(
+            [
+                binary,
+                "-mode", "coordinator",
+                "-host", "127.0.0.1",
+                "-port", str(api_port),
+                "-dir", pages_dir,
+                "-checkpoint-dir", cp_dir,
+                "-allow-local",
+                "-lease-ttl", "4s",
+                "-heartbeat-interval", "1s",
+                "-domain-delay", "300ms",
+                "-max-retries", "1",
+            ],
+            stdout=coord_log,
+            stderr=subprocess.STDOUT,
+        )
+        wait_for_http(f"{base_api}/api/cluster/status", timeout=10.0)
+
+        for wid in ("worker-1", "worker-2"):
+            wlog = open_log(wid)
+            worker_procs[wid] = subprocess.Popen(
+                [
+                    binary,
+                    "-mode", "worker",
+                    "-coordinator", base_api,
+                    "-worker-id", wid,
+                    "-workers", "2",
+                    "-allow-local",
+                ],
+                stdout=wlog,
+                stderr=subprocess.STDOUT,
+            )
+
+        # Wait until both workers register as online
+        deadline = time.monotonic() + 10.0
+        cluster_data = {}
+        while time.monotonic() < deadline:
+            code, resp = http_json("GET", f"{base_api}/api/cluster/status")
+            if code == 200:
+                cluster_data = resp.get("data", {})
+                if cluster_data.get("mode") == "coordinator" and cluster_data.get("online_workers") == 2:
+                    break
+            time.sleep(0.1)
+        assert cluster_data.get("online_workers") == 2, (
+            f"Expected 2 online workers, got {cluster_data}\n{read_logs()}"
+        )
+
+        # Start distributed crawl
+        status, body = http_json("POST", f"{base_api}/api/crawl/start", {
+            "url": f"http://127.0.0.1:{site_port}/",
+            "workers": 4,
+            "max_pages": 20,
+            "max_depth": 2,
+            "domain_delay_ms": 300,
+        })
+        assert status in (200, 202), f"Distributed crawl start failed ({status}): {body}\n{read_logs()}"
+
+        # Wait until /slow.html arrives at the mock server
+        assert slow_started.wait(timeout=15.0), f"Timed out waiting for /slow.html request\n{read_logs()}"
+
+        # Deterministically select a worker with active_leases > 0 and kill it mid-crawl
+        victim_id = None
+        pick_deadline = time.monotonic() + 2.0
+        while time.monotonic() < pick_deadline and victim_id is None:
+            code, resp = http_json("GET", f"{base_api}/api/cluster/status")
+            if code == 200:
+                workers = resp.get("data", {}).get("workers", [])
+                active_workers = [w for w in workers if w.get("active_leases", 0) > 0 and w.get("worker_id") in worker_procs]
+                if active_workers:
+                    active_workers.sort(key=lambda w: w.get("active_leases", 0), reverse=True)
+                    victim_id = active_workers[0]["worker_id"]
+                    break
+            time.sleep(0.05)
+        assert victim_id is not None, f"Failed to find a worker with active_leases > 0 while /slow.html in flight\n{read_logs()}"
+
+        victim_proc = worker_procs[victim_id]
+        victim_proc.kill()
+        victim_proc.wait(timeout=5)
+        slow_release.set()
+
+        # Wait for surviving worker to finish crawl cleanly after lease reclaim
+        finish_deadline = time.monotonic() + 30.0
+        crawl_state = ""
+        while time.monotonic() < finish_deadline:
+            code, st = http_json("GET", f"{base_api}/api/crawl/status")
+            if code == 200:
+                crawl_state = st.get("data", {}).get("state", "")
+                if crawl_state == "COMPLETED":
+                    break
+            time.sleep(0.15)
+        assert crawl_state == "COMPLETED", (
+            f"Expected COMPLETED after killing {victim_id}, got {crawl_state!r}\n{read_logs()}"
+        )
+
+        # Fetch final cluster status and URL list
+        code, final_cluster_resp = http_json("GET", f"{base_api}/api/cluster/status")
+        assert code == 200, f"GET /api/cluster/status failed ({code}): {final_cluster_resp}"
+        final_cluster = final_cluster_resp.get("data", {})
+        reclaimed = final_cluster.get("reclaimed_leases", 0)
+        assert reclaimed >= 1, (
+            f"Expected reclaimed_leases >= 1 after killing {victim_id}, got {final_cluster}\n{read_logs()}"
+        )
+
+        with lock:
+            recorded = list(events)
+
+        robots_reqs = [e for e in recorded if e[2] == "/robots.txt"]
+        blocked_reqs = [e for e in recorded if e[2] == "/blocked.html"]
+        page_reqs = [e for e in recorded if e[2] in all_expected_paths]
+
+        assert len(robots_reqs) == 1, f"Expected exactly 1 /robots.txt request, got {len(robots_reqs)}"
+        assert len(blocked_reqs) == 0, f"Expected 0 /blocked.html requests, got {len(blocked_reqs)}"
+
+        # Check zero duplicate completed URLs in checkpoint.json
+        cp_path = os.path.join(cp_dir, "checkpoint.json")
+        assert os.path.isfile(cp_path), f"Expected checkpoint.json at {cp_path}"
+        with open(cp_path, "r", encoding="utf-8") as f:
+            cp = json.load(f)
+
+        cp_urls = cp.get("urls", [])
+        norm_urls = [u.get("normalized", "") for u in cp_urls]
+        assert len(norm_urls) == len(set(norm_urls)), f"Duplicate normalized URLs found in checkpoint: {norm_urls}"
+
+        completed_paths = {
+            (u.get("normalized", "").split(f":{site_port}", 1)[-1] or "/")
+            for u in cp_urls
+            if u.get("status") == "completed"
+        }
+        missing_pages = [p for p in all_expected_paths if p not in completed_paths]
+        assert not missing_pages, f"Expected all pages completed, missing={missing_pages}, completed={sorted(completed_paths)}"
+
+        # Verify no un-reclaimed page was fetched more than once
+        counts: dict[str, int] = {}
+        for _, _, p, _ in page_reqs:
+            counts[p] = counts.get(p, 0) + 1
+        extra_fetches = sum(max(0, c - 1) for c in counts.values())
+        assert extra_fetches <= reclaimed, (
+            f"Unexpected duplicate fetches beyond reclaimed leases: extra_fetches={extra_fetches}, "
+            f"reclaimed={reclaimed}, counts={counts}"
+        )
+
+        # Multi-worker per-domain pacing across >= 6 paced URLs (8 total non-robots pages, burst=3, delay=300ms)
+        page_timestamps = sorted(e[0] for e in page_reqs)
+        elapsed_span = page_timestamps[-1] - page_timestamps[0]
+        assert elapsed_span >= 0.80, (
+            f"Expected multi-worker pacing span >= 0.80s for {len(all_expected_paths)} pages at 300ms delay, "
+            f"got {elapsed_span:.3f}s"
+        )
+
+        print(
+            f"  PASS: 1x /robots.txt, 0x /blocked.html, 0 duplicate records "
+            f"(extra_fetches={extra_fetches}, reclaimed_leases={reclaimed}), "
+            f"pacing_span={elapsed_span:.2f}s >= 0.80s, killed={victim_id} -> COMPLETED"
+        )
+    finally:
+        slow_release.set()
+        for proc in worker_procs.values():
+            stop_process(proc)
+        if coord_proc is not None:
+            stop_process(coord_proc)
+        mock_server.shutdown()
+        mock_server.server_close()
+        mock_thread.join(timeout=5)
+        for fh in log_files:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run CrawlSync mock-site E2E suite")
     parser.add_argument(
@@ -565,7 +876,8 @@ def main() -> int:
             stop_process(mock_proc)
 
         check_server_pause_resume(binary_path, root_dir, work_dir)
-        print("\nALL MOCK-SITE E2E CHECKS PASSED.")
+        check_distributed_cluster(binary_path, work_dir)
+        print("\nALL MOCK-SITE & DISTRIBUTED E2E CHECKS PASSED.")
         return 0
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

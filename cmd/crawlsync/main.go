@@ -2,14 +2,17 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
+	"crawlsync/internal/cluster"
 	"crawlsync/internal/controller"
 	"crawlsync/internal/server"
 	"crawlsync/internal/state"
@@ -17,8 +20,9 @@ import (
 )
 
 func main() {
+	mode := flag.String("mode", "standalone", "Execution mode: standalone, coordinator, or worker")
 	targetURL := flag.String("url", "https://example.com", "Target start URL to crawl (new session)")
-	workers := flag.Int("workers", 5, "Number of concurrent worker goroutines (1-20)")
+	workers := flag.Int("workers", 5, "Number of concurrent worker goroutines (1-20 standalone/coordinator, 1-64 worker)")
 	maxPages := flag.Int("max-pages", 10, "Maximum number of pages to crawl")
 	maxDepth := flag.Int("max-depth", 2, "Maximum link discovery depth (0 = seed only, -1 = unlimited)")
 	timeoutSec := flag.Int("timeout", 10, "HTTP request timeout in seconds")
@@ -34,7 +38,38 @@ func main() {
 	serve := flag.Bool("serve", false, "Enable REST API server mode")
 	port := flag.Int("port", 8080, "REST API server port (1-65535)")
 	host := flag.String("host", "127.0.0.1", "REST API server bind host")
+	coordinatorURL := flag.String("coordinator", "http://127.0.0.1:8080", "Coordinator HTTP URL (worker mode)")
+	workerIDFlag := flag.String("worker-id", "", "Worker node identifier (worker mode; auto-generated when empty)")
+	clusterTokenFlag := flag.String("cluster-token", "", "Shared bearer token for cluster auth (falls back to CRAWLSYNC_CLUSTER_TOKEN)")
+	leaseTTL := flag.Duration("lease-ttl", cluster.DefaultLeaseTTL, "Task lease TTL in coordinator mode (e.g. 30s)")
+	heartbeatInterval := flag.Duration("heartbeat-interval", cluster.DefaultHeartbeatInterval, "Worker heartbeat interval in coordinator mode (e.g. 10s)")
 	flag.Parse()
+
+	explicitFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+
+	normalizedMode := strings.ToLower(strings.TrimSpace(*mode))
+	switch normalizedMode {
+	case "standalone", "coordinator", "worker":
+	default:
+		fmt.Printf("[Config ERROR] Invalid mode %q: must be standalone, coordinator, or worker\n", *mode)
+		os.Exit(1)
+	}
+
+	if *leaseTTL <= 0 {
+		fmt.Printf("[Config ERROR] Invalid lease-ttl %v: must be > 0\n", *leaseTTL)
+		os.Exit(1)
+	}
+	if *heartbeatInterval <= 0 {
+		fmt.Printf("[Config ERROR] Invalid heartbeat-interval %v: must be > 0\n", *heartbeatInterval)
+		os.Exit(1)
+	}
+	if *heartbeatInterval >= *leaseTTL {
+		fmt.Printf("[Config ERROR] Invalid heartbeat-interval %v: must be less than lease-ttl %v\n", *heartbeatInterval, *leaseTTL)
+		os.Exit(1)
+	}
 
 	if *domainDelay < 0 {
 		fmt.Printf("[Config ERROR] Invalid domain-delay %v: must be >= 0\n", *domainDelay)
@@ -45,15 +80,36 @@ func main() {
 		os.Exit(1)
 	}
 
-	explicitFlags := make(map[string]bool)
-	flag.Visit(func(f *flag.Flag) {
-		explicitFlags[f.Name] = true
-	})
+	clusterToken := *clusterTokenFlag
+	if !explicitFlags["cluster-token"] {
+		clusterToken = os.Getenv("CRAWLSYNC_CLUSTER_TOKEN")
+	}
+
+	if normalizedMode == "coordinator" {
+		if err := cluster.ValidateCoordinatorBind(*host, clusterToken); err != nil {
+			fmt.Printf("[Config ERROR] %v\n", err)
+			os.Exit(1)
+		}
+		checkpointDir := resolveCheckpointDir(*checkpointDirFlag, *storageDirFlag, explicitFlags["checkpoint-dir"])
+		respectRobots := !*ignoreRobots
+		coord := cluster.NewCoordinator(cluster.CoordinatorConfig{
+			LeaseTTL:          *leaseTTL,
+			HeartbeatInterval: *heartbeatInterval,
+			AllowLocal:        *allowLocal,
+		})
+		runServerMode(*host, *port, *storageDirFlag, checkpointDir, *workers, *checkpointInterval, *domainDelay, *maxRetries, *allowLocal, respectRobots, *resume, *retryFailed, coord, clusterToken, *leaseTTL, *heartbeatInterval)
+		return
+	}
+
+	if normalizedMode == "worker" {
+		runWorkerMode(*coordinatorURL, *workerIDFlag, *workers, *allowLocal, clusterToken)
+		return
+	}
 
 	if *serve {
 		checkpointDir := resolveCheckpointDir(*checkpointDirFlag, *storageDirFlag, explicitFlags["checkpoint-dir"])
 		respectRobots := !*ignoreRobots
-		runServerMode(*host, *port, *storageDirFlag, checkpointDir, *workers, *checkpointInterval, *domainDelay, *maxRetries, *allowLocal, respectRobots, *resume, *retryFailed)
+		runServerMode(*host, *port, *storageDirFlag, checkpointDir, *workers, *checkpointInterval, *domainDelay, *maxRetries, *allowLocal, respectRobots, *resume, *retryFailed, nil, "", 0, 0)
 		return
 	}
 
@@ -301,12 +357,12 @@ func resolveCheckpointDir(cliCheckpointDir, cliStorageDir string, explicitCheckp
 	return filepath.Join(filepath.Dir(cliStorageDir), "checkpoints")
 }
 
-// runServerMode starts CrawlSync in REST API server mode.
+// runServerMode starts CrawlSync in REST API server mode (standalone or coordinator).
 //
 // OS CONCEPT - SERVICE DAEMONIZATION & CLEAN DECOUPLING:
 // The server operates as an HTTP service daemon without spawning any crawler
 // threads or controllers until an explicit client request is accepted.
-func runServerMode(host string, port int, storageDir, checkpointDir string, workers int, cpInterval, domainDelay time.Duration, maxRetries int, allowLocal, respectRobots, resume, retryFailed bool) {
+func runServerMode(host string, port int, storageDir, checkpointDir string, workers int, cpInterval, domainDelay time.Duration, maxRetries int, allowLocal, respectRobots, resume, retryFailed bool, coord *cluster.Coordinator, clusterToken string, leaseTTL, heartbeatInterval time.Duration) {
 	if port < 1 || port > 65535 {
 		fmt.Printf("[Server ERROR] Invalid port %d: must be between 1 and 65535\n", port)
 		os.Exit(1)
@@ -327,6 +383,7 @@ func runServerMode(host string, port int, storageDir, checkpointDir string, work
 		DefaultDomainDelay:        &dd,
 		DefaultMaxRetries:         &mr,
 		AllowLocal:                allowLocal,
+		Coordinator:               coord,
 	})
 
 	var recoveredSession *server.CrawlSessionInfo
@@ -346,23 +403,40 @@ func runServerMode(host string, port int, storageDir, checkpointDir string, work
 	}
 
 	srv, err := server.NewServer(server.ServerConfig{
-		Host:    host,
-		Port:    port,
-		Service: svc,
+		Host:         host,
+		Port:         port,
+		Service:      svc,
+		Coordinator:  coord,
+		ClusterToken: clusterToken,
 	})
 	if err != nil {
 		fmt.Printf("[Server ERROR] Initialization failed: %v\n", err)
 		os.Exit(1)
 	}
 
+	authStatus := "disabled (loopback only)"
+	if strings.TrimSpace(clusterToken) != "" {
+		authStatus = "enabled (bearer token)"
+	}
+
 	fmt.Println("==================================================")
-	if resume {
+	if coord != nil && resume {
+		fmt.Println(" CrawlSync - Distributed Coordinator (Recovered)")
+	} else if coord != nil {
+		fmt.Println(" CrawlSync - Distributed Coordinator Mode")
+	} else if resume {
 		fmt.Println(" CrawlSync - Phase 8 Server & Recovered Dashboard")
 	} else {
 		fmt.Println(" CrawlSync - Phase 8 Server & Dashboard Mode")
 	}
 	fmt.Println("==================================================")
 	fmt.Printf("Dashboard URL:       http://%s/\n", srv.Addr())
+	if coord != nil {
+		fmt.Printf("Mode:                coordinator\n")
+		fmt.Printf("Cluster Auth:        %s\n", authStatus)
+		fmt.Printf("Lease TTL:           %v\n", leaseTTL)
+		fmt.Printf("Heartbeat Interval:  %v\n", heartbeatInterval)
+	}
 	fmt.Printf("Storage Directory:   %s\n", storageDir)
 	fmt.Printf("Checkpoint Directory:%s\n", checkpointDir)
 	fmt.Printf("Default Workers:     %d\n", workers)
@@ -389,6 +463,14 @@ func runServerMode(host string, port int, storageDir, checkpointDir string, work
 	fmt.Println("  GET  /api/workers          - Worker pool monitoring")
 	fmt.Println("  GET  /api/urls             - List and filter URLs")
 	fmt.Println("  GET  /api/urls/{id}        - Get URL detail by sequence ID")
+	fmt.Println("  GET  /api/cluster/status   - Cluster mode and worker telemetry")
+	if coord != nil {
+		fmt.Println("  POST /api/cluster/workers/register      - Register worker node")
+		fmt.Println("  POST /api/cluster/workers/{id}/heartbeat - Renew worker leases")
+		fmt.Println("  POST /api/cluster/tasks/claim           - Lease ready crawl tasks")
+		fmt.Println("  POST /api/cluster/tasks/{leaseId}/ack   - Acknowledge task completion")
+		fmt.Println("  POST /api/cluster/tasks/{leaseId}/nack  - Release or retry task lease")
+	}
 	fmt.Println("--------------------------------------------------")
 	fmt.Println("[Server] Ready to accept API requests. Press Ctrl+C to shut down.")
 
@@ -412,4 +494,56 @@ func runServerMode(host string, port int, storageDir, checkpointDir string, work
 	}
 
 	fmt.Println("[Server] Server stopped cleanly.")
+}
+
+// runWorkerMode starts CrawlSync as a stateless distributed worker node.
+func runWorkerMode(coordinatorURL, workerID string, concurrency int, allowLocal bool, clusterToken string) {
+	if concurrency < 1 || concurrency > 64 {
+		fmt.Printf("[Config ERROR] Invalid workers %d for worker mode: must be between 1 and 64\n", concurrency)
+		os.Exit(1)
+	}
+
+	resolvedID := strings.TrimSpace(workerID)
+	if resolvedID == "" {
+		resolvedID = cluster.GenerateWorkerID()
+	}
+
+	w, err := cluster.NewWorker(cluster.WorkerConfig{
+		CoordinatorURL: coordinatorURL,
+		WorkerID:       resolvedID,
+		Concurrency:    concurrency,
+		AllowLocal:     allowLocal,
+		ClusterToken:   clusterToken,
+	})
+	if err != nil {
+		fmt.Printf("[Config ERROR] Worker initialization failed: %v\n", err)
+		os.Exit(1)
+	}
+
+	authStatus := "disabled (loopback only)"
+	if strings.TrimSpace(clusterToken) != "" {
+		authStatus = "enabled (bearer token)"
+	}
+
+	fmt.Println("==================================================")
+	fmt.Println(" CrawlSync - Distributed Worker Node")
+	fmt.Println("==================================================")
+	fmt.Printf("Mode:                worker\n")
+	fmt.Printf("Worker ID:           %s\n", w.WorkerID())
+	fmt.Printf("Coordinator URL:     %s\n", strings.TrimRight(strings.TrimSpace(coordinatorURL), "/"))
+	fmt.Printf("Local Concurrency:   %d\n", concurrency)
+	fmt.Printf("Allow Local IPs:     %t\n", allowLocal)
+	fmt.Printf("Cluster Auth:        %s\n", authStatus)
+	fmt.Println("--------------------------------------------------")
+	fmt.Println("[Worker] Connecting to coordinator. Press Ctrl+C to drain and shut down.")
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := w.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Printf("[Worker ERROR] Worker exited with error: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Println("[Worker] Worker drained active leases and stopped cleanly.")
 }

@@ -133,13 +133,13 @@ document.addEventListener('DOMContentLoaded', () => {
       const targetId = link.getAttribute('data-target');
       if (!targetId) return;
 
+      const targetEl = document.getElementById(targetId);
+      if (!targetEl || targetEl.hidden) return;
+
       navLinks.forEach(l => l.classList.remove('active'));
       link.classList.add('active');
 
-      const targetEl = document.getElementById(targetId);
-      if (targetEl) {
-        targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
       // Close mobile drawer on navigation without hijacking focus
       if (window.innerWidth <= 768 && appContainer && appContainer.classList.contains('sidebar-mobile-open')) {

@@ -38,6 +38,10 @@ func TestFetcher_HTMLSuccess(t *testing.T) {
 		t.Errorf("status code = %d, want %d", res.StatusCode, http.StatusOK)
 	}
 
+	if res.ContentType != "text/html; charset=utf-8" {
+		t.Errorf("content type = %q, want %q", res.ContentType, "text/html; charset=utf-8")
+	}
+
 	if !strings.Contains(string(res.Body), "Hello CrawlSync") {
 		t.Errorf("expected body to contain 'Hello CrawlSync', got %s", string(res.Body))
 	}
@@ -62,6 +66,10 @@ func TestFetcher_NonHTMLRejected(t *testing.T) {
 
 	if !strings.Contains(res.Error.Error(), "rejected non-HTML Content-Type") {
 		t.Errorf("unexpected error message: %v", res.Error)
+	}
+
+	if res.ContentType != "application/json" {
+		t.Errorf("content type = %q, want %q", res.ContentType, "application/json")
 	}
 }
 
