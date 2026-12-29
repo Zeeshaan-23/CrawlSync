@@ -1103,3 +1103,81 @@ func TestCoordinator_UnreportedLeaseIsReclaimed(t *testing.T) {
 		t.Fatalf("expected ErrInvalidRequest for oversized lease_ids, got %v", err)
 	}
 }
+
+// ClusterStatus exposes per-host politeness state, with waits frozen while paused.
+func TestCoordinator_ClusterStatusHosts(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
+	coord := NewCoordinator(CoordinatorConfig{
+		LeaseTTL:       time.Hour,
+		ReaperInterval: time.Hour,
+		NowFunc:        clk.Now,
+		AllowLocal:     true,
+	})
+	if st := coord.ClusterStatus(); st.Hosts == nil || len(st.Hosts) != 0 {
+		t.Fatalf("expected empty non-nil hosts without a session, got %#v", st.Hosts)
+	}
+	if _, err := coord.RegisterWorker(RegisterWorkerRequest{WorkerID: "w1", Concurrency: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	mgr := urlmanager.NewManager()
+	runner, cancel, done := startTestSession(t, coord, controller.Config{
+		StartURL:      "http://example.com/",
+		MaxPages:      10,
+		MaxDepth:      1,
+		StorageDir:    filepath.Join(dir, "pages"),
+		CheckpointDir: filepath.Join(dir, "cp"),
+		AllowLocal:    true,
+		RespectRobots: boolPtr(false),
+		DomainDelay:   durPtr(500 * time.Millisecond),
+	}, mgr)
+	defer func() {
+		cancel()
+		<-done
+	}()
+	waitForCondition(t, time.Second, "seed enqueued", func() bool {
+		return mgr.GetStats().TotalDiscovered == 1
+	})
+
+	claim, err := coord.ClaimTasks(context.Background(), ClaimTasksRequest{WorkerID: "w1", MaxTasks: 1})
+	if err != nil || len(claim.Tasks) != 1 {
+		t.Fatalf("expected 1 leased task, got %d (err=%v)", len(claim.Tasks), err)
+	}
+	host := func() controller.HostStatus {
+		t.Helper()
+		st := coord.ClusterStatus()
+		if len(st.Hosts) != 1 || st.TotalHosts != 1 {
+			t.Fatalf("expected exactly one host, got %+v (total %d)", st.Hosts, st.TotalHosts)
+		}
+		return st.Hosts[0]
+	}
+	if h := host(); h.Host != "example.com" || h.State != controller.HostStateIdle || h.ActiveLeases != 1 || h.DelayMs != 500 {
+		t.Fatalf("unexpected host while leased: %+v", h)
+	}
+
+	if _, err := coord.NackTask(context.Background(), claim.Tasks[0].LeaseID, TaskNackRequest{
+		WorkerID: "w1", SessionID: claim.Tasks[0].SessionID, Reason: ReasonRetryableError,
+		StatusCode: http.StatusTooManyRequests, RetryAfterMs: 20000, HasRetryAfter: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if h := host(); h.State != controller.HostStateCooldown || h.WaitMs != 20000 || h.Retrying != 1 || h.ActiveLeases != 0 {
+		t.Fatalf("unexpected host after 429: %+v", h)
+	}
+
+	if err := runner.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(5 * time.Second)
+	if h := host(); h.WaitMs != 20000 {
+		t.Fatalf("wait must stay frozen while paused, got %+v", h)
+	}
+	if err := runner.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(5 * time.Second)
+	if h := host(); h.WaitMs != 15000 {
+		t.Fatalf("wait must resume counting down from 20s, got %+v", h)
+	}
+}

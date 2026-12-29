@@ -75,7 +75,7 @@ None yet.
 ### Blockers/Concerns
 
 - [Phase 5 audit, 2026-12-29] Fixed: orphaned leases renewed forever (heartbeats now list held leases) and unauthenticated crawl controls (`SEC-01`).
-- [Phase 5 audit, 2026-12-29] Open: the dashboard has no per-domain politeness/retry view, which Phase 5 success criterion 4 asks for.
+- [Phase 5 audit, 2026-12-29] Fixed: the Cluster panel now shows per-website politeness and retry state (Phase 5 success criterion 4).
 
 ## Deferred Items
 

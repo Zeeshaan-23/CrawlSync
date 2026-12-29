@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"regexp"
 	"time"
+
+	"crawlsync/internal/controller"
 )
 
 // Cluster protocol defaults and bounds.
@@ -19,6 +21,7 @@ const (
 	MaxLinkLength             = 4096
 	MaxTrackedWorkers         = 1024
 	maxHeartbeatLeases        = 256
+	maxStatusHosts            = 20
 
 	ReasonWorkerShutdown = "worker_shutdown"
 	ReasonRetryableError = "retryable_error"
@@ -171,4 +174,9 @@ type ClusterStatus struct {
 	OnlineWorkers       int                `json:"online_workers"`
 	StaleWorkers        int                `json:"stale_workers"`
 	Workers             []WorkerNodeStatus `json:"workers"`
+
+	// Hosts lists per-host politeness and retry state for the active session, busiest first
+	// and capped at maxStatusHosts; TotalHosts counts every tracked host.
+	Hosts      []controller.HostStatus `json:"hosts"`
+	TotalHosts int                     `json:"total_hosts"`
 }

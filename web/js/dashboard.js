@@ -37,7 +37,9 @@ class DashboardController {
         active_leases: 0,
         reclaimed_leases: 0,
         online_workers: 0,
-        workers: []
+        workers: [],
+        hosts: [],
+        total_hosts: 0
       },
       urlQuery: {
         limit: 20,
@@ -129,6 +131,8 @@ class DashboardController {
       clusterInflightLeases: document.getElementById('cluster-inflight-leases'),
       clusterReclaimedLeases: document.getElementById('cluster-reclaimed-leases'),
       clusterWorkersTbody: document.getElementById('cluster-workers-tbody'),
+      clusterHostsTbody: document.getElementById('cluster-hosts-tbody'),
+      clusterHostsNote: document.getElementById('cluster-hosts-note'),
 
       // URL Explorer
       urlFilterStatus: document.getElementById('filter-url-status'),
@@ -307,7 +311,9 @@ class DashboardController {
           active_leases: clusterData.active_leases || 0,
           reclaimed_leases: clusterData.reclaimed_leases || 0,
           online_workers: clusterData.online_workers || 0,
-          workers: Array.isArray(clusterData.workers) ? clusterData.workers : []
+          workers: Array.isArray(clusterData.workers) ? clusterData.workers : [],
+          hosts: Array.isArray(clusterData.hosts) ? clusterData.hosts : [],
+          total_hosts: clusterData.total_hosts || 0
         };
       }
 
@@ -669,6 +675,8 @@ class DashboardController {
       this.dom.clusterReclaimedLeases.textContent = Components.formatNumber(cluster.reclaimed_leases || 0);
     }
 
+    this._renderClusterHosts(cluster);
+
     if (!this.dom.clusterWorkersTbody) return;
 
     if (workers.length === 0) {
@@ -685,6 +693,25 @@ class DashboardController {
       html += Components.renderClusterWorkerRow(w);
     }
     this.dom.clusterWorkersTbody.innerHTML = html;
+  }
+
+  /**
+   * Render per-website politeness and retry state (busiest websites first).
+   * @private
+   */
+  _renderClusterHosts(cluster) {
+    if (!this.dom.clusterHostsTbody) return;
+    const hosts = Array.isArray(cluster.hosts) ? cluster.hosts : [];
+    const total = cluster.total_hosts || hosts.length;
+
+    if (this.dom.clusterHostsNote) {
+      this.dom.clusterHostsNote.textContent = total > hosts.length
+        ? `Busiest ${hosts.length} of ${Components.formatNumber(total)}`
+        : '';
+    }
+    this.dom.clusterHostsTbody.innerHTML = hosts.length > 0
+      ? hosts.map(h => Components.renderClusterHostRow(h)).join('')
+      : '<tr><td colspan="7" class="table-empty-cell">No active crawl</td></tr>';
   }
 
   /**

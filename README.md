@@ -394,6 +394,7 @@ Then open the dashboard on Machine A, enter the token under **API settings**, an
 - **Token:** You can set `CRAWLSYNC_CLUSTER_TOKEN` instead of `--cluster-token`. A coordinator refuses to listen beyond localhost without a token.
 - **What it protects:** All worker endpoints and the crawl controls (start, pause, resume, stop, checkpoint). Status pages and the list of crawled URLs are readable without it.
 - **Leases:** Each URL is lent to a worker for `--lease-ttl` (default `30s`) and renewed by heartbeats (`--heartbeat-interval`, default `10s`). If a worker stops reporting a URL, the lease expires and the URL is requeued.
+- **Websites table:** The dashboard's Cluster panel shows, for the 20 busiest websites, the wait before the next request, the spacing in use, and what is queued or waiting to be retried.
 - **Upgrading:** Run the same CrawlSync version on the coordinator and all workers.
 
 ---

@@ -898,6 +898,8 @@ func (c *Coordinator) ClusterStatus() ClusterStatus {
 		return workers[i].WorkerID < workers[j].WorkerID
 	})
 
+	hosts, totalHosts := c.hostStatusesLocked(now)
+
 	return ClusterStatus{
 		Mode:                "coordinator",
 		SessionID:           c.sessionID,
@@ -909,7 +911,33 @@ func (c *Coordinator) ClusterStatus() ClusterStatus {
 		OnlineWorkers:       onlineCount,
 		StaleWorkers:        staleCount,
 		Workers:             workers,
+		Hosts:               hosts,
+		TotalHosts:          totalHosts,
 	}
+}
+
+// hostStatusesLocked reports per-host politeness state for the active session.
+func (c *Coordinator) hostStatusesLocked(now time.Time) ([]controller.HostStatus, int) {
+	reporter, ok := c.frontier.(interface {
+		HostStatuses(now time.Time, limit int) ([]controller.HostStatus, int)
+	})
+	if !ok || !c.active || c.stopped {
+		return []controller.HostStatus{}, 0
+	}
+	// Waits are frozen while paused and shifted on resume, so measure from the pause.
+	if c.paused && !c.pausedAt.IsZero() {
+		now = c.pausedAt
+	}
+	hosts, total := reporter.HostStatuses(now, maxStatusHosts)
+
+	leasesByHost := make(map[string]int, len(c.leases))
+	for _, lease := range c.leases {
+		leasesByHost[controller.NormalizeHostKey(lease.url)]++
+	}
+	for i := range hosts {
+		hosts[i].ActiveLeases = leasesByHost[hosts[i].Host]
+	}
+	return hosts, total
 }
 
 func (c *Coordinator) shiftPausedTimersLocked(now time.Time) {

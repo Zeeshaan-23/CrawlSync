@@ -204,6 +204,43 @@ const Components = {
   },
 
   /**
+   * Render one website's politeness and retry state as a table row (XSS-safe).
+   * @param {Object} host HostStatus
+   * @returns {string} HTML string
+   */
+  renderClusterHostRow(host) {
+    const states = {
+      ready: ['badge-running', 'Ready', 'The next request can start now'],
+      pacing: ['badge-completed', 'Spacing', 'Waiting between requests to stay polite'],
+      cooldown: ['badge-paused', 'Cooling down', 'The website asked the crawler to slow down'],
+      retry_wait: ['badge-paused', 'Retry wait', 'Only failed URLs are left, waiting to be tried again'],
+      idle: ['badge-idle', 'Idle', 'Nothing queued for this website']
+    };
+    const [badgeClass, label, hint] = states[host.state] || ['badge-idle', 'Unknown', ''];
+    const safeHost = this.escapeHTML(host.host || '--');
+    const wait = host.wait_ms > 0 ? this.formatDuration(host.wait_ms) : (host.state === 'ready' ? 'Now' : '--');
+    const spacing = host.delay_ms > 0 ? this.formatDuration(host.delay_ms) : 'None';
+    const source = host.crawl_delay_ms > 0 && host.crawl_delay_ms >= host.delay_ms ? ' (robots.txt)' : '';
+
+    return `
+      <tr>
+        <td class="cluster-worker-id" title="${safeHost}">${safeHost}</td>
+        <td>
+          <span class="state-badge ${badgeClass}" title="${hint}">
+            <span class="badge-dot"></span>
+            <span class="badge-text">${label}</span>
+          </span>
+        </td>
+        <td class="cluster-num-cell">${this.escapeHTML(wait)}</td>
+        <td class="cluster-num-cell">${this.escapeHTML(spacing)}${source}</td>
+        <td class="cluster-num-cell">${this.formatNumber(host.pending || 0)}</td>
+        <td class="cluster-num-cell">${this.formatNumber(host.retrying || 0)}</td>
+        <td class="cluster-num-cell">${this.formatNumber(host.active_leases || 0)}</td>
+      </tr>
+    `;
+  },
+
+  /**
    * Render a single distributed Cluster Worker table row (XSS-safe).
    * @param {Object} worker WorkerNodeStatus
    * @returns {string} HTML string

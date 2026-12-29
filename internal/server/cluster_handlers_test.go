@@ -156,6 +156,9 @@ func TestCluster_StatusEndpointModes(t *testing.T) {
 		if env.Data.Workers == nil || len(env.Data.Workers) != 0 {
 			t.Errorf("expected non-nil empty workers slice, got %#v", env.Data.Workers)
 		}
+		if !strings.Contains(rec.Body.String(), `"hosts":[]`) {
+			t.Errorf("expected JSON array hosts:[], got %s", rec.Body.String())
+		}
 		if !strings.Contains(rec.Body.String(), `"workers":[]`) {
 			t.Errorf("expected JSON array workers:[], got %s", rec.Body.String())
 		}

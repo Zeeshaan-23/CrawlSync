@@ -752,6 +752,7 @@ func (s *CrawlerService) ClusterStatus() cluster.ClusterStatus {
 		return cluster.ClusterStatus{
 			Mode:    "standalone",
 			Workers: []cluster.WorkerNodeStatus{},
+			Hosts:   []controller.HostStatus{},
 		}
 	}
 	return s.options.Coordinator.ClusterStatus()
