@@ -2553,7 +2553,7 @@ func TestController_RatePacingAndCrawlDelay(t *testing.T) {
 				switch r.URL.Path {
 				case "/robots.txt":
 					w.Header().Set("Content-Type", "text/plain")
-					_, _ = fmt.Fprint(w, "User-agent: *\nCrawl-delay: 0.4\n")
+					_, _ = fmt.Fprint(w, "User-agent: *\nCrawl-delay: 1\n")
 				case "/":
 					w.Header().Set("Content-Type", "text/html; charset=utf-8")
 					_, _ = fmt.Fprint(w, `<html><body><a href="/p1">1</a><a href="/p2">2</a><a href="/p3">3</a></body></html>`)
@@ -2601,13 +2601,14 @@ func TestController_RatePacingAndCrawlDelay(t *testing.T) {
 		}
 
 		respectElapsed := runCase(t, true, 100*time.Millisecond)
-		if respectElapsed < 350*time.Millisecond {
-			t.Errorf("RespectRobots=true with Crawl-delay=0.4s took %v, expected >= 350ms", respectElapsed)
+		if respectElapsed < 900*time.Millisecond {
+			t.Errorf("RespectRobots=true with Crawl-delay=1s took %v, expected >= 900ms", respectElapsed)
 		}
 
 		ignoreElapsed := runCase(t, false, 0)
-		if ignoreElapsed >= 250*time.Millisecond {
-			t.Errorf("RespectRobots=false with DomainDelay=0 took %v, expected < 250ms", ignoreElapsed)
+		// Well below the 1s crawl delay, but roomy enough for slow CI runners under -race.
+		if ignoreElapsed >= 900*time.Millisecond {
+			t.Errorf("RespectRobots=false with DomainDelay=0 took %v, expected < 900ms", ignoreElapsed)
 		}
 	})
 }
