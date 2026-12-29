@@ -1,11 +1,24 @@
 # CrawlSync
 
-> **Concurrent Web Crawler with Worker-Pool Management, Atomic Checkpointing, and Fault Recovery**
+> **Concurrent and Distributed Web Crawler with Atomic Checkpointing and Fault Recovery**
 
-[![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go)](https://go.dev/)
 [![Tests](https://img.shields.io/badge/Tests-Passing-success)](docs/TECHNICAL_AUDIT.md)
 [![Race Detector](https://img.shields.io/badge/Race%20Detector-Clean-brightgreen)](docs/TECHNICAL_AUDIT.md)
 [![Course](https://img.shields.io/badge/Course-Operating%20Systems-blue)]()
+
+**Status:** All five roadmap phases are complete. CrawlSync runs from the command line, as a web dashboard, or as a distributed crawler with one coordinator and many workers.
+
+**Want to try it?** The [Manual Testing Guide](docs/TESTING_GUIDE.md) lists every command in order and says which terminal to run it in.
+
+| Phase | What it added | Status |
+| :--- | :--- | :--- |
+| 1 | Correct HTTP error handling and private-address (SSRF) protection | Complete |
+| 2 | `robots.txt` compliance | Complete |
+| 3 | Per-site speed limits and automatic retries | Complete |
+| 4 | Swappable storage parts and sharded page folders | Complete |
+| 5 | Coordinator and workers, cluster dashboard, token-protected controls | Complete |
+| 6 | Any site to Markdown and images | Not started |
 
 ---
 
@@ -132,7 +145,7 @@ CrawlSync uses Go's standard library almost exclusively, avoiding unnecessary de
 
 | Technology | Role in CrawlSync |
 | :--- | :--- |
-| **Go (1.22+)** | Core systems programming language providing type safety, memory safety, and high-performance compilation. |
+| **Go (1.27+)** | Core systems programming language providing type safety, memory safety, and high-performance compilation. |
 | **Goroutines** | Lightweight user-space threads (starting at 2 KB stack) managed by Go's G-M-P runtime scheduler for high-concurrency downloads. |
 | **Go Channels** | Thread-safe CSP communication pipelines (unbuffered `jobsChan` rendezvous + buffered `resultsChan`) inside `internal/controller/`. |
 | **`sync.Mutex` & `sync.RWMutex`** | Mutual exclusion primitives safeguarding critical sections in the URL Manager, Worker Pool, and Checkpoint Manager. |
@@ -210,6 +223,7 @@ crawlsync/
 │   ├── pages/                       # Downloaded HTML files, in hash-prefix folders (<ab>/*.html)
 │   └── checkpoints/                 # Checkpoint snapshots (checkpoint.json, checkpoint.prev.json)
 ├── docs/                            # Documentation, Audits & Academic Reports
+│   ├── TESTING_GUIDE.md             # Step-by-step manual test commands with terminal markers
 │   ├── ARCHITECTURE.md              # Deep architectural specification
 │   ├── OS_CONCEPTS.md               # OS concept mapping for academic viva preparation
 │   ├── TECHNICAL_AUDIT.md           # Formal technical audit against course requirements
@@ -218,7 +232,7 @@ crawlsync/
 │   └── REPORT_FACTS.md              # Verified technical fact reference
 ├── .github/workflows/ci.yml         # Automated GitHub Actions workflow on push/PR to main
 ├── test_server.py                   # Root launcher for the Python test server
-├── go.mod                           # Go module definition (Go 1.27.3 / 1.22+ compatible)
+├── go.mod                           # Go module definition (Go 1.27.3)
 └── README.md                        # This document
 ```
 
@@ -228,7 +242,7 @@ crawlsync/
 
 Before running CrawlSync, ensure you have the following installed:
 
-1. **Go:** Version 1.22 or newer.
+1. **Go:** Version 1.27.3 or newer. Go 1.21 to 1.27.2 downloads the right version automatically on the first build.
    - Verify installation:
      ```bash
      go version
@@ -250,8 +264,8 @@ Before running CrawlSync, ensure you have the following installed:
 
 ### 1. Clone or Download the Repository
 ```bash
-git clone https://github.com/your-username/crawlsync.git
-cd crawlsync
+git clone https://github.com/Zeeshaan-23/CrawlSync.git
+cd CrawlSync
 ```
 
 ### 2. Download Go Dependencies
@@ -432,10 +446,11 @@ The CrawlSync dashboard provides real-time visibility into the internal state of
 3. **Crawl Progress & Chart.js Visualizer:** Donut chart reflecting the proportion of completed, in-progress, pending, and failed URLs.
 4. **Worker Activity Monitor:** Real-time card for every worker thread displaying its current status (`IDLE` vs `DOWNLOADING`) and the exact URL currently being fetched.
 5. **URL Explorer Table:** Comprehensive data grid displaying sequence numbers, URLs, status badges, HTTP status codes, payload sizes, download durations, and discovery depths.
-6. **Server-Side Pagination:** When discovered URLs exceed 20 items, pagination controls (`← Prev` and `Next →`) allow smooth browsing across multiple pages without browser lag.
-7. **Collapsible Sidebar:** Expand or collapse the navigation sidebar smoothly. Press `Ctrl+B` (or `Cmd+B` on macOS) to toggle via keyboard. Preferences are saved in `localStorage`.
-8. **Mobile Off-Canvas Drawer:** On tablet and mobile screens ($\le 768\text{px}$), the sidebar transitions into a drawer with backdrop overlay.
-9. **Docked Control Bar:** Persistent bottom action bar containing primary runtime actions:
+6. **Cluster Panel (coordinator mode only):** Lists each worker with its heartbeat and active leases, and the 20 busiest websites with their request spacing, next request time, and retry queue.
+7. **Server-Side Pagination:** When discovered URLs exceed 20 items, pagination controls (`← Prev` and `Next →`) allow smooth browsing across multiple pages without browser lag.
+8. **Collapsible Sidebar:** Expand or collapse the navigation sidebar smoothly. Press `Ctrl+B` (or `Cmd+B` on macOS) to toggle via keyboard. Preferences are saved in `localStorage`.
+9. **Mobile Off-Canvas Drawer:** On tablet and mobile screens ($\le 768\text{px}$), the sidebar transitions into a drawer with backdrop overlay.
+10. **Docked Control Bar:** Persistent bottom action bar containing primary runtime actions:
    - **Start Crawl:** Opens the crawl configuration modal (URL, workers `1–20`, max pages, max depth `>= 0` or **Unlimited depth** `-1`, timeout, domain restriction, resume, and retry-failed options; press `Escape` to dismiss).
    - **Pause:** Temporarily halts job dispatching via nil-channel gating; in-flight downloads conclude cleanly.
    - **Resume:** Resumes job dispatching from the pending queue.
@@ -481,6 +496,8 @@ When launching with `--resume`:
 
 ## 12. Testing & Continuous Integration
 
+To test every feature by hand, follow the [Manual Testing Guide](docs/TESTING_GUIDE.md).
+
 CrawlSync includes unit tests, race-detection suites, and an automated mock-site end-to-end verification pipeline (`scripts/ci.ps1` locally on Windows, and `.github/workflows/ci.yml` on GitHub Actions for every push and pull request targeting `main`):
 
 ```bash
@@ -499,13 +516,18 @@ The automated mock-site E2E harness (`scripts/run_e2e_mock.py`) spins up `testsi
 2. Full 4-worker CLI crawl (`42` discovered URLs = `38` completed including `/` and `/index.html`, plus `4` failed).
 3. Duplicate-detection fixture crawl (`shared.html` scheduled, fetched, and persisted once).
 4. Strict HTTP error handling (confirming `/status-500` is marked `failed` with `0` saved error HTML files).
-5. Server-mode lifecycle (`Start` $\to$ `Pause` $\to$ `Checkpoint` $\to$ `Resume` $\to$ `Completed`).
+5. `robots.txt` blocking, and fetching the same page with `--ignore-robots`.
+6. Retries after `503` and `429` responses, including `Retry-After`.
+7. Per-site request spacing with several workers.
+8. Server-mode lifecycle (`Start` $\to$ `Pause` $\to$ `Checkpoint` $\to$ `Resume` $\to$ `Completed`).
+9. Distributed crawl with one coordinator and two workers, where one worker is killed and its URL is reclaimed.
 
 ### Dedicated Duplicate Detection & Single-Schedule Verification:
 For complete methodology, HTTP request log analysis, unit concurrency barrier tests (100 goroutines), and multi-worker trial data proving that shared URLs are scheduled, requested, and downloaded exactly once, see:
 - Duplicate URL Detection Test Report: [`docs/DUPLICATE_DETECTION_TEST.md`](docs/DUPLICATE_DETECTION_TEST.md)
 
 ### What These Tests Validate:
+- **`internal/cluster`:** Task leases, heartbeats, lost-lease recovery, result retries, token checks, and per-website status.
 - **`internal/controller`:** Worker pool dispatching, dynamic channel select multiplexing, empty queue termination, deterministic pause/resume semantics, and graceful shutdown.
 - **`internal/fetcher`:** HTTP request timeout deadlines, response size caps (5 MB), non-HTML content-type rejection, and SSRF loopback/private IP blocking.
 - **`internal/parser`:** `<a href>` extraction, relative-to-absolute URL resolution, malformed HTML resilience, and same-domain restrictions.
@@ -592,7 +614,7 @@ For complete experimental details, mathematical derivations, and Operating Syste
 
 ## 15. Limitations
 
-CrawlSync began as a single-node Operating Systems concurrency prototype and still has intentional scope limits as it evolves toward production distributed crawling:
+CrawlSync began as a single-node Operating Systems concurrency prototype and still has intentional scope limits:
 
 1. **No JavaScript Execution:** CrawlSync downloads raw HTML over HTTP/HTTPS. It does not run a headless browser engine (such as Chromium) and cannot execute client-side single-page applications that render content dynamically via client-side JavaScript.
 2. **No Built-in TLS:** The coordinator serves plain HTTP, so the cluster token and page contents are readable on the network path. Use a trusted network, a VPN, or a TLS reverse proxy.
@@ -603,7 +625,7 @@ CrawlSync began as a single-node Operating Systems concurrency prototype and sti
 
 ## 16. Development Plan & Future Scope
 
-Following the completed OS assignment prototype, CrawlSync is being systematically hardened into a polite single-node crawler and then scaled into a distributed crawling platform:
+Following the completed OS assignment prototype, CrawlSync was hardened into a polite single-node crawler and then scaled into a distributed crawler:
 
 ### Completed Hardening & Recent Improvements
 - **HTTP Status & Error Correctness:** `Fetcher.Fetch` classifies `2xx` responses separately from permanent `4xx` failures and retryable `429`/`5xx` statuses (`Retryable` and `RetryAfter` metadata), preventing HTTP error pages from being persisted as completed crawls.
