@@ -1095,3 +1095,226 @@ func TestRecovery_RateLimitAndRetryCheckpointCompat(t *testing.T) {
 		}
 	})
 }
+
+func TestRecovery_ShardedAndLegacyLayouts(t *testing.T) {
+	if SchemaVersion != 1 {
+		t.Fatalf("SchemaVersion = %d, want 1 (must remain unchanged for PREP-02)", SchemaVersion)
+	}
+
+	t.Run("LegacyFlatResumes", func(t *testing.T) {
+		storageDir := t.TempDir()
+		flatFile := filepath.Join(storageDir, "example_123456789abc.html")
+		if err := os.WriteFile(flatFile, []byte("<html>flat</html>"), 0644); err != nil {
+			t.Fatalf("WriteFile flat failed: %v", err)
+		}
+
+		now := time.Now().UTC()
+		cp := validTestCheckpoint()
+		cp.Version = SchemaVersion
+		cp.Sequence = 1
+		cp.Stats = urlmanager.Stats{TotalDiscovered: 1, Completed: 1}
+		cp.URLs = []urlmanager.URLItem{
+			{
+				Sequence:     1,
+				URL:          "https://example.com/",
+				Normalized:   "https://example.com/",
+				Status:       urlmanager.StatusCompleted,
+				Depth:        0,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+				StatusCode:   200,
+				SavedPath:    flatFile,
+			},
+		}
+
+		if err := ValidateForRecovery(cp, RecoveryValidationOptions{AllowLocal: false, StorageDir: storageDir}); err != nil {
+			t.Fatalf("ValidateForRecovery failed for legacy flat path: %v", err)
+		}
+
+		mgr := urlmanager.NewManager()
+		if err := mgr.Restore(cp.URLs, urlmanager.RestoreOptions{StorageDir: storageDir}); err != nil {
+			t.Fatalf("Restore failed for legacy flat path: %v", err)
+		}
+		got, ok := mgr.GetStatus("https://example.com/")
+		if !ok || got.Status != urlmanager.StatusCompleted || got.SavedPath != flatFile {
+			t.Fatalf("expected legacy flat item completed in-place, got ok=%t item=%+v", ok, got)
+		}
+		if _, err := os.Stat(flatFile); err != nil {
+			t.Fatalf("expected legacy flat file to remain in-place, stat err=%v", err)
+		}
+	})
+
+	t.Run("OneLevelShardedResumes", func(t *testing.T) {
+		storageDir := t.TempDir()
+		shardDir := filepath.Join(storageDir, "a1")
+		if err := os.MkdirAll(shardDir, 0755); err != nil {
+			t.Fatalf("MkdirAll shardDir failed: %v", err)
+		}
+		shardedFile := filepath.Join(shardDir, "example_a1b2c3d4e5f6.html")
+		if err := os.WriteFile(shardedFile, []byte("<html>sharded</html>"), 0644); err != nil {
+			t.Fatalf("WriteFile sharded failed: %v", err)
+		}
+
+		now := time.Now().UTC()
+		cp := validTestCheckpoint()
+		cp.Version = SchemaVersion
+		cp.Sequence = 1
+		cp.Stats = urlmanager.Stats{TotalDiscovered: 1, Completed: 1}
+		cp.URLs = []urlmanager.URLItem{
+			{
+				Sequence:     1,
+				URL:          "https://example.com/",
+				Normalized:   "https://example.com/",
+				Status:       urlmanager.StatusCompleted,
+				Depth:        0,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+				StatusCode:   200,
+				SavedPath:    shardedFile,
+			},
+		}
+
+		if err := ValidateForRecovery(cp, RecoveryValidationOptions{AllowLocal: false, StorageDir: storageDir}); err != nil {
+			t.Fatalf("ValidateForRecovery failed for sharded path: %v", err)
+		}
+
+		mgr := urlmanager.NewManager()
+		if err := mgr.Restore(cp.URLs, urlmanager.RestoreOptions{StorageDir: storageDir}); err != nil {
+			t.Fatalf("Restore failed for sharded path: %v", err)
+		}
+		got, ok := mgr.GetStatus("https://example.com/")
+		if !ok || got.Status != urlmanager.StatusCompleted || got.SavedPath != shardedFile {
+			t.Fatalf("expected sharded item completed in-place, got ok=%t item=%+v", ok, got)
+		}
+	})
+
+	t.Run("MixedLegacyAndShardedResumes", func(t *testing.T) {
+		storageDir := t.TempDir()
+		flatFile := filepath.Join(storageDir, "flat.html")
+		if err := os.WriteFile(flatFile, []byte("<html>flat</html>"), 0644); err != nil {
+			t.Fatalf("WriteFile flat failed: %v", err)
+		}
+		shardDir := filepath.Join(storageDir, "0f")
+		if err := os.MkdirAll(shardDir, 0755); err != nil {
+			t.Fatalf("MkdirAll shardDir failed: %v", err)
+		}
+		shardedFile := filepath.Join(shardDir, "sharded.html")
+		if err := os.WriteFile(shardedFile, []byte("<html>sharded</html>"), 0644); err != nil {
+			t.Fatalf("WriteFile sharded failed: %v", err)
+		}
+
+		now := time.Now().UTC()
+		cp := validTestCheckpoint()
+		cp.Version = SchemaVersion
+		cp.Sequence = 2
+		cp.Stats = urlmanager.Stats{TotalDiscovered: 2, Completed: 2}
+		cp.URLs = []urlmanager.URLItem{
+			{
+				Sequence:     1,
+				URL:          "https://example.com/",
+				Normalized:   "https://example.com/",
+				Status:       urlmanager.StatusCompleted,
+				Depth:        0,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+				StatusCode:   200,
+				SavedPath:    flatFile,
+			},
+			{
+				Sequence:     2,
+				URL:          "https://example.com/p1",
+				Normalized:   "https://example.com/p1",
+				Status:       urlmanager.StatusCompleted,
+				Depth:        1,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+				StatusCode:   200,
+				SavedPath:    shardedFile,
+			},
+		}
+
+		if err := ValidateForRecovery(cp, RecoveryValidationOptions{AllowLocal: false, StorageDir: storageDir}); err != nil {
+			t.Fatalf("ValidateForRecovery failed for mixed layout: %v", err)
+		}
+
+		mgr := urlmanager.NewManager()
+		if err := mgr.Restore(cp.URLs, urlmanager.RestoreOptions{StorageDir: storageDir}); err != nil {
+			t.Fatalf("Restore failed for mixed layout: %v", err)
+		}
+		if stats := mgr.GetStats(); stats.Completed != 2 || stats.TotalDiscovered != 2 {
+			t.Fatalf("expected Completed=2 TotalDiscovered=2, got %+v", stats)
+		}
+	})
+
+	t.Run("InvalidShardNamesAndDepthsRejected", func(t *testing.T) {
+		storageDir := t.TempDir()
+		cases := []struct {
+			name      string
+			savedPath string
+		}{
+			{"UppercaseShard", filepath.Join(storageDir, "AA", "page.html")},
+			{"NonHexShard", filepath.Join(storageDir, "gg", "page.html")},
+			{"Depth2", filepath.Join(storageDir, "ab", "cd", "page.html")},
+			{"ShortShard", filepath.Join(storageDir, "a", "page.html")},
+			{"TrailingSlash", filepath.Join(storageDir, "ab") + "/"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cp := validTestCheckpoint()
+				cp.URLs = []urlmanager.URLItem{cp.URLs[0]}
+				cp.URLs[0].SavedPath = tc.savedPath
+
+				err := ValidateForRecovery(cp, RecoveryValidationOptions{AllowLocal: false, StorageDir: storageDir})
+				if err == nil {
+					t.Fatalf("expected ValidateForRecovery to reject %q, got nil", tc.savedPath)
+				}
+				if !strings.Contains(err.Error(), "security violation") {
+					t.Fatalf("expected 'security violation' for %q, got: %v", tc.savedPath, err)
+				}
+			})
+		}
+	})
+
+	t.Run("SymlinkedShardDirRejected", func(t *testing.T) {
+		storageDir := t.TempDir()
+		outsideDir := t.TempDir()
+		shardLink := filepath.Join(storageDir, "ab")
+		if err := os.Symlink(outsideDir, shardLink); err != nil {
+			t.Skipf("os.Symlink not permitted without elevation (%v); tested in environments where supported", err)
+		}
+
+		cp := validTestCheckpoint()
+		cp.URLs = []urlmanager.URLItem{cp.URLs[0]}
+		cp.URLs[0].SavedPath = filepath.Join(shardLink, "page.html")
+
+		err := ValidateForRecovery(cp, RecoveryValidationOptions{AllowLocal: false, StorageDir: storageDir})
+		if err == nil {
+			t.Fatal("expected symlinked shard directory to be rejected")
+		}
+		if !strings.Contains(err.Error(), "security violation") || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected 'security violation' and 'symlink' error, got: %v", err)
+		}
+	})
+
+	t.Run("DanglingShardSymlinkRejected", func(t *testing.T) {
+		storageDir := t.TempDir()
+		outsideDir := t.TempDir()
+		danglingShard := filepath.Join(storageDir, "cd")
+		if err := os.Symlink(filepath.Join(outsideDir, "missing"), danglingShard); err != nil {
+			t.Skipf("os.Symlink not permitted without elevation (%v); tested in environments where supported", err)
+		}
+
+		cp := validTestCheckpoint()
+		cp.URLs = []urlmanager.URLItem{cp.URLs[0]}
+		cp.URLs[0].SavedPath = filepath.Join(danglingShard, "page.html")
+
+		err := ValidateForRecovery(cp, RecoveryValidationOptions{AllowLocal: false, StorageDir: storageDir})
+		if err == nil {
+			t.Fatal("expected dangling shard symlink to be rejected")
+		}
+		if !strings.Contains(err.Error(), "security violation") || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected 'security violation' and 'symlink' error, got: %v", err)
+		}
+	})
+}

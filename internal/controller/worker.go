@@ -3,21 +3,16 @@ package controller
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
-	"net/url"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 
 	"crawlsync/internal/fetcher"
 	"crawlsync/internal/parser"
-	"crawlsync/internal/state"
 	"crawlsync/internal/urlmanager"
 )
 
@@ -71,6 +66,7 @@ type WorkerPool struct {
 	robotsCache   *fetcher.RobotsCache
 	respectRobots bool
 	storageDir    string
+	pageStore     PageStore
 	sameDomain    bool
 
 	mu      sync.RWMutex
@@ -93,6 +89,7 @@ func NewWorkerPool(count int, f *fetcher.Fetcher, storageDir string, sameDomain 
 		workerCount: count,
 		fetcher:     f,
 		storageDir:  storageDir,
+		pageStore:   NewLocalPageStore(storageDir),
 		sameDomain:  sameDomain,
 		workers:     make([]WorkerInfo, count),
 	}
@@ -113,6 +110,16 @@ func NewWorkerPool(count int, f *fetcher.Fetcher, storageDir string, sameDomain 
 func (wp *WorkerPool) SetRobotsPolicy(cache *fetcher.RobotsCache, respectRobots bool) {
 	wp.robotsCache = cache
 	wp.respectRobots = respectRobots
+}
+
+// SetPageStore configures the PageStore used to persist downloaded HTML pages.
+// Passing nil restores the default LocalPageStore rooted at wp.storageDir.
+func (wp *WorkerPool) SetPageStore(store PageStore) {
+	if store == nil {
+		wp.pageStore = NewLocalPageStore(wp.storageDir)
+		return
+	}
+	wp.pageStore = store
 }
 
 // Start launches the worker goroutines.
@@ -273,40 +280,13 @@ func (wp *WorkerPool) GetWorkerStates() []WorkerInfo {
 
 var invalidFileChars = regexp.MustCompile(`[^a-zA-Z0-9_\-\.]`)
 
-// savePageToDisk saves downloaded HTML content to the designated storage directory.
-// Uses a sanitised slug + SHA-256 hash to ensure collision-free, cross-platform valid filenames.
+// savePageToDisk delegates HTML persistence to the configured PageStore.
 func (wp *WorkerPool) savePageToDisk(pageURL string, body []byte) (string, error) {
-	storageDir := wp.storageDir
-	if storageDir == "" {
-		storageDir = filepath.Join("data", "pages")
+	store := wp.pageStore
+	if store == nil {
+		store = NewLocalPageStore(wp.storageDir)
 	}
-
-	parsed, err := url.Parse(pageURL)
-	var slug string
-	if err == nil {
-		slug = parsed.Host + "_" + strings.Trim(parsed.Path, "/")
-	} else {
-		slug = "page"
-	}
-
-	slug = invalidFileChars.ReplaceAllString(slug, "_")
-	if len(slug) > 40 {
-		slug = slug[:40]
-	}
-
-	// Compute hash of URL for collision resistance
-	hash := sha256.Sum256([]byte(pageURL))
-	hashHex := hex.EncodeToString(hash[:])[:12]
-
-	filename := fmt.Sprintf("%s_%s.html", slug, hashHex)
-	fullPath := filepath.Join(storageDir, filename)
-	tmpPattern := fmt.Sprintf("%s_%s-*.tmp", slug, hashHex)
-
-	if err := state.WriteAtomic(storageDir, fullPath, "", tmpPattern, body); err != nil {
-		return "", fmt.Errorf("atomic page write failed for %s: %w", fullPath, err)
-	}
-
-	return fullPath, nil
+	return store.Save(pageURL, body)
 }
 
 // IsInterruptedError checks whether an error is caused by context cancellation or deadline expiration.

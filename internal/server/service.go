@@ -109,6 +109,15 @@ type CrawlSessionInfo struct {
 	IsResumed          bool           `json:"is_resumed"`
 }
 
+// URLStore is the read-only URL query seam consumed by CrawlerService.
+type URLStore interface {
+	GetStats() urlmanager.Stats
+	GetFilteredURLs(opts urlmanager.URLFilterOptions) (items []urlmanager.URLItem, total int, filtered int)
+	GetBySequence(seq int64) (*urlmanager.URLItem, bool)
+}
+
+var _ URLStore = (*urlmanager.Manager)(nil)
+
 // CrawlerService orchestrates CrawlSync sessions, managing the active Controller and URL Manager
 // behind a strictly synchronized, deadlock-free state machine.
 //
@@ -124,7 +133,7 @@ type CrawlerService struct {
 	activeSessionID  string
 	activeConfig     controller.Config
 	activeController *controller.Controller
-	activeManager    *urlmanager.Manager
+	activeManager    URLStore
 	sessionDoneChan  chan struct{}
 	lastRunError     error
 }

@@ -140,13 +140,13 @@ func TestController_CompleteGraphCrawl(t *testing.T) {
 		}
 	}
 
-	// 3. Assert all downloaded HTML files were saved to disk in storageDir
-	files, err := os.ReadDir(cfg.StorageDir)
+	// 3. Assert all downloaded HTML files were saved in valid 1-level shard dirs
+	htmlCount, err := countShardedHTMLFiles(cfg.StorageDir)
 	if err != nil {
-		t.Fatalf("failed reading storage dir: %v", err)
+		t.Fatalf("failed walking storage dir: %v", err)
 	}
-	if len(files) != 4 {
-		t.Errorf("expected 4 saved HTML files in %s, found %d", cfg.StorageDir, len(files))
+	if htmlCount != 4 {
+		t.Errorf("expected 4 saved HTML files in %s, found %d", cfg.StorageDir, htmlCount)
 	}
 
 	// 4. Assert final completion checkpoint was written
@@ -617,12 +617,9 @@ func TestController_ShutdownResultDraining(t *testing.T) {
 	// Wait until /fast has completed its network download and final .html disk save (ignoring .tmp staging files)
 	fastFileSaved := false
 	for i := 0; i < 100; i++ {
-		entries, _ := os.ReadDir(cfg.StorageDir)
-		htmlCount := 0
-		for _, e := range entries {
-			if !e.IsDir() && filepath.Ext(e.Name()) == ".html" {
-				htmlCount++
-			}
+		htmlCount, walkErr := countShardedHTMLFiles(cfg.StorageDir)
+		if walkErr != nil {
+			t.Fatalf("failed walking storage dir: %v", walkErr)
 		}
 		// StorageDir contains root (/) and /fast once /fast is atomically committed
 		if htmlCount >= 2 {
@@ -2133,12 +2130,12 @@ func TestController_RobotsCompliance(t *testing.T) {
 			t.Errorf("blocked URL error = %q, want prefix %q", item.ErrorMessage, urlmanager.RobotsBlockedErrorPrefix)
 		}
 
-		entries, err := os.ReadDir(cfg.StorageDir)
+		htmlCount, err := countShardedHTMLFiles(cfg.StorageDir)
 		if err != nil {
-			t.Fatalf("failed reading storage dir: %v", err)
+			t.Fatalf("failed walking storage dir: %v", err)
 		}
-		if len(entries) != 2 {
-			t.Errorf("expected 2 saved files (/ and /allowed.html), got %d", len(entries))
+		if htmlCount != 2 {
+			t.Errorf("expected 2 saved files (/ and /allowed.html), got %d", htmlCount)
 		}
 
 		cp, err := state.Load(filepath.Join(cfg.CheckpointDir, state.CheckpointFileName))
@@ -3075,4 +3072,481 @@ func TestController_RetryBackoffAndPauseFreeze(t *testing.T) {
 			t.Errorf("final stats = %+v, want Completed=1, Retrying=0, Failed=0", stats)
 		}
 	})
+}
+
+func countShardedHTMLFiles(storageDir string) (int, error) {
+	count := 0
+	err := filepath.WalkDir(storageDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if d == nil || d.IsDir() {
+			return nil
+		}
+		if filepath.Ext(d.Name()) != ".html" {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("saved html entry %q is not a regular file", path)
+		}
+		rel, relErr := filepath.Rel(storageDir, path)
+		if relErr != nil {
+			return relErr
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) != 2 || !urlmanager.IsValidShardDir(parts[0]) {
+			return fmt.Errorf("saved html file %q is not inside a valid 1-level [0-9a-f]{2} shard directory", rel)
+		}
+		count++
+		return nil
+	})
+	return count, err
+}
+
+type fakeFrontier struct {
+	mu             sync.Mutex
+	queue          []Job
+	enqueuedCount  int
+	confirmedCount int
+}
+
+var _ Frontier = (*fakeFrontier)(nil)
+
+func newFakeFrontier() *fakeFrontier {
+	return &fakeFrontier{}
+}
+
+func (f *fakeFrontier) Len() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.queue)
+}
+
+func (f *fakeFrontier) Enqueue(job Job, now time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.queue = append(f.queue, job)
+	f.enqueuedCount++
+}
+
+func (f *fakeFrontier) ScheduleRetry(job Job, nextRetryAt, now time.Time) {
+	f.Enqueue(job, now)
+}
+
+func (f *fakeFrontier) ObserveCrawlDelay(hostKey string, crawlDelay time.Duration, now time.Time) {}
+
+func (f *fakeFrontier) SetHostCooldown(hostKey string, until, now time.Time) {}
+
+func (f *fakeFrontier) PeekReady(now time.Time) (job Job, hostKey string, fromRetry bool, ok bool, wakeAt time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.queue) == 0 {
+		return Job{}, "", false, false, time.Time{}
+	}
+	return f.queue[0], normalizeHostKey(f.queue[0].URL), false, true, time.Time{}
+}
+
+func (f *fakeFrontier) ConfirmDispatched(hostKey string, fromRetry bool, now time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.queue) > 0 {
+		f.queue = f.queue[1:]
+		f.confirmedCount++
+	}
+}
+
+func (f *fakeFrontier) ShiftBackoffs(delta time.Duration, now time.Time) {}
+
+type fakeURLStore struct {
+	mu               sync.Mutex
+	items            map[string]*urlmanager.URLItem
+	stats            urlmanager.Stats
+	getStatsCalls    int
+	tryScheduleCalls int
+}
+
+var _ URLStore = (*fakeURLStore)(nil)
+
+func newFakeURLStore() *fakeURLStore {
+	return &fakeURLStore{
+		items: make(map[string]*urlmanager.URLItem),
+	}
+}
+
+func (s *fakeURLStore) TrySchedule(rawURL string, depth int) (bool, string, error) {
+	norm, err := urlmanager.NormalizeURL(rawURL)
+	if err != nil {
+		return false, "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tryScheduleCalls++
+	if _, exists := s.items[norm]; exists {
+		return false, norm, nil
+	}
+	s.items[norm] = &urlmanager.URLItem{
+		URL:        rawURL,
+		Normalized: norm,
+		Status:     urlmanager.StatusPending,
+		Depth:      depth,
+	}
+	s.stats.TotalDiscovered++
+	s.stats.Pending++
+	return true, norm, nil
+}
+
+func (s *fakeURLStore) MarkInProgress(normURL string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, ok := s.items[normURL]
+	if !ok {
+		return fmt.Errorf("url not found: %s", normURL)
+	}
+	if item.Status == urlmanager.StatusPending {
+		s.stats.Pending--
+	}
+	item.Status = urlmanager.StatusInProgress
+	s.stats.InProgress++
+	return nil
+}
+
+func (s *fakeURLStore) MarkCompletedWithMetadata(normURL string, statusCode int, size int64, duration time.Duration, savedPath string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, ok := s.items[normURL]
+	if !ok {
+		return fmt.Errorf("url not found: %s", normURL)
+	}
+	if item.Status == urlmanager.StatusInProgress {
+		s.stats.InProgress--
+	}
+	item.Status = urlmanager.StatusCompleted
+	item.StatusCode = statusCode
+	item.Size = size
+	item.SavedPath = savedPath
+	s.stats.Completed++
+	return nil
+}
+
+func (s *fakeURLStore) MarkFailed(normURL string, statusCode int, err error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, ok := s.items[normURL]
+	if !ok {
+		return fmt.Errorf("url not found: %s", normURL)
+	}
+	if item.Status == urlmanager.StatusInProgress {
+		s.stats.InProgress--
+	}
+	item.Status = urlmanager.StatusFailed
+	item.StatusCode = statusCode
+	s.stats.Failed++
+	return nil
+}
+
+func (s *fakeURLStore) MarkRetrying(normURL string, statusCode int, err error, retryCount int, nextRetryAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, ok := s.items[normURL]
+	if !ok {
+		return fmt.Errorf("url not found: %s", normURL)
+	}
+	if item.Status == urlmanager.StatusInProgress {
+		s.stats.InProgress--
+	}
+	item.Status = urlmanager.StatusRetrying
+	item.RetryCount = retryCount
+	s.stats.Retrying++
+	return nil
+}
+
+func (s *fakeURLStore) GetStats() urlmanager.Stats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.getStatsCalls++
+	return s.stats
+}
+
+func (s *fakeURLStore) Snapshot() urlmanager.Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	urls := make([]urlmanager.URLItem, 0, len(s.items))
+	for _, it := range s.items {
+		urls = append(urls, *it)
+	}
+	return urlmanager.Snapshot{
+		Stats:      s.stats,
+		URLs:       urls,
+		CapturedAt: time.Now(),
+	}
+}
+
+func (s *fakeURLStore) GetPendingItems() []urlmanager.URLItem { return nil }
+
+func (s *fakeURLStore) GetRetryingItems() []urlmanager.URLItem { return nil }
+
+func (s *fakeURLStore) ShiftRetryingNextRetryAt(delta time.Duration) {}
+
+type fakeSessionStore struct {
+	mu        sync.Mutex
+	saveCount int64
+	saves     int
+}
+
+var _ SessionStore = (*fakeSessionStore)(nil)
+
+func (s *fakeSessionStore) Save(sessionID string, cfg state.CheckpointConfig, snap urlmanager.Snapshot, elapsed ...time.Duration) (*state.Checkpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saveCount++
+	s.saves++
+	return &state.Checkpoint{
+		Version:   state.SchemaVersion,
+		SessionID: sessionID,
+		Sequence:  s.saveCount,
+		Config:    cfg,
+		Stats:     snap.Stats,
+		URLs:      snap.URLs,
+	}, nil
+}
+
+func (s *fakeSessionStore) SaveCount() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveCount
+}
+
+func (s *fakeSessionStore) SetSaveCount(seq int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saveCount = seq
+}
+
+type fakePageStore struct {
+	mu        sync.Mutex
+	saved     map[string][]byte
+	saveCalls int
+}
+
+var _ PageStore = (*fakePageStore)(nil)
+
+func newFakePageStore() *fakePageStore {
+	return &fakePageStore{saved: make(map[string][]byte)}
+}
+
+func (s *fakePageStore) Save(pageURL string, body []byte) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saveCalls++
+	key := "fake://" + pageURL
+	cp := make([]byte, len(body))
+	copy(cp, body)
+	s.saved[key] = cp
+	return key, nil
+}
+
+func (s *fakePageStore) Read(savedPath string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.saved[savedPath]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	return cp, nil
+}
+
+func (s *fakePageStore) Validate(savedPath string) (string, error) {
+	return savedPath, nil
+}
+
+func TestController_WithDepsAndPageStore(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<html><body>Hello DI</body></html>`)
+	}))
+	defer ts.Close()
+
+	tempDir := t.TempDir()
+	fFrontier := newFakeFrontier()
+	fURL := newFakeURLStore()
+	fSess := &fakeSessionStore{}
+	fPage := newFakePageStore()
+
+	cfg := Config{
+		StartURL:       ts.URL + "/",
+		WorkerCount:    1,
+		MaxPages:       1,
+		MaxDepth:       0,
+		RequestTimeout: 2 * time.Second,
+		StorageDir:     filepath.Join(tempDir, "pages"),
+		CheckpointDir:  filepath.Join(tempDir, "checkpoints"),
+		SameDomainOnly: true,
+		AllowLocal:     true,
+		RespectRobots:  boolPtr(false),
+	}
+
+	ctrl, err := NewControllerWithDeps(cfg, Deps{
+		URLStore:     fURL,
+		SessionStore: fSess,
+		PageStore:    fPage,
+		FrontierFactory: func(userDelay time.Duration, respectRobots bool, workerCount int) Frontier {
+			return fFrontier
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewControllerWithDeps failed: %v", err)
+	}
+
+	if ctrl.GetURLStore() != fURL {
+		t.Errorf("GetURLStore() did not return injected fake URLStore")
+	}
+	if ctrl.GetURLManager() != nil {
+		t.Errorf("expected GetURLManager() == nil for non-default URLStore, got %v", ctrl.GetURLManager())
+	}
+	if ctrl.CheckpointManager() != nil {
+		t.Errorf("expected CheckpointManager() == nil for non-default SessionStore, got %v", ctrl.CheckpointManager())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := ctrl.Run(ctx); err != nil {
+		t.Fatalf("ctrl.Run failed: %v", err)
+	}
+
+	fURL.mu.Lock()
+	urlStats := fURL.stats
+	fURL.mu.Unlock()
+	if urlStats.TotalDiscovered != 1 || urlStats.Completed != 1 {
+		t.Errorf("unexpected fake URLStore stats: %+v (want TotalDiscovered=1, Completed=1)", urlStats)
+	}
+
+	fFrontier.mu.Lock()
+	enq, conf := fFrontier.enqueuedCount, fFrontier.confirmedCount
+	fFrontier.mu.Unlock()
+	if enq != 1 || conf != 1 {
+		t.Errorf("fake Frontier enqueued=%d confirmed=%d, want 1 and 1", enq, conf)
+	}
+
+	fPage.mu.Lock()
+	pageSaves := fPage.saveCalls
+	fPage.mu.Unlock()
+	if pageSaves != 1 {
+		t.Errorf("fake PageStore saveCalls=%d, want 1", pageSaves)
+	}
+
+	fSess.mu.Lock()
+	sessSaves := fSess.saves
+	fSess.mu.Unlock()
+	if sessSaves < 1 || fSess.SaveCount() < 1 {
+		t.Errorf("expected fake SessionStore.Save to be called at least once, got saves=%d count=%d", sessSaves, fSess.SaveCount())
+	}
+
+	// Verify typed-nil (*urlmanager.Manager)(nil) passed to NewController creates a working default manager.
+	var typedNil *urlmanager.Manager
+	ctrlDefault, err := NewController(cfg, typedNil)
+	if err != nil {
+		t.Fatalf("NewController(cfg, typedNil) failed: %v", err)
+	}
+	if ctrlDefault.GetURLManager() == nil {
+		t.Fatalf("expected non-nil default GetURLManager() when typed-nil manager passed")
+	}
+	if got := ctrlDefault.GetStats(); got.TotalDiscovered != 0 {
+		t.Errorf("expected empty default manager stats, got %+v", got)
+	}
+
+	// Verify WorkerPool.SetPageStore(nil) restores default LocalPageStore.
+	fallbackDir := filepath.Join(tempDir, "fallback_pages")
+	wp := NewWorkerPool(1, nil, fallbackDir, true)
+	wp.SetPageStore(fPage)
+	if _, err := wp.savePageToDisk(ts.URL+"/custom", []byte("<html>custom</html>")); err != nil {
+		t.Fatalf("savePageToDisk with fake store failed: %v", err)
+	}
+	fPage.mu.Lock()
+	pageSavesAfter := fPage.saveCalls
+	fPage.mu.Unlock()
+	if pageSavesAfter != 2 {
+		t.Errorf("expected fake PageStore saveCalls=2 after SetPageStore(fPage), got %d", pageSavesAfter)
+	}
+
+	wp.SetPageStore(nil)
+	savedPath, err := wp.savePageToDisk(ts.URL+"/fallback", []byte("<html>fallback</html>"))
+	if err != nil {
+		t.Fatalf("savePageToDisk after SetPageStore(nil) failed: %v", err)
+	}
+	if _, err := os.Stat(savedPath); err != nil {
+		t.Fatalf("expected fallback page file %q to exist: %v", savedPath, err)
+	}
+	fallbackCount, err := countShardedHTMLFiles(fallbackDir)
+	if err != nil {
+		t.Fatalf("countShardedHTMLFiles(fallbackDir) failed: %v", err)
+	}
+	if fallbackCount != 1 {
+		t.Errorf("expected 1 sharded HTML file in fallbackDir, got %d", fallbackCount)
+	}
+}
+
+func TestController_ScheduleDiscoveredLinks_MaxPagesNoLoopScan(t *testing.T) {
+	fURL := newFakeURLStore()
+	fFrontier := newFakeFrontier()
+
+	ctrl, err := NewControllerWithDeps(Config{
+		StartURL: "https://example.com/",
+		MaxPages: 3,
+		MaxDepth: 5,
+	}, Deps{
+		URLStore: fURL,
+		FrontierFactory: func(userDelay time.Duration, respectRobots bool, workerCount int) Frontier {
+			return fFrontier
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewControllerWithDeps failed: %v", err)
+	}
+
+	if _, _, err := fURL.TrySchedule("https://example.com/", 0); err != nil {
+		t.Fatalf("seed TrySchedule failed: %v", err)
+	}
+	fURL.mu.Lock()
+	fURL.getStatsCalls = 0
+	fURL.tryScheduleCalls = 0
+	fURL.mu.Unlock()
+
+	links := []string{
+		"https://example.com/a",
+		"https://example.com/a/",
+		"https://example.com/a#frag",
+		"https://example.com/b",
+		"https://example.com/c",
+		"https://example.com/d",
+	}
+
+	ctrl.scheduleDiscoveredLinks(fFrontier, links, 1, true, time.Now())
+
+	fURL.mu.Lock()
+	statsCalls := fURL.getStatsCalls
+	schedCalls := fURL.tryScheduleCalls
+	totalDiscovered := fURL.stats.TotalDiscovered
+	fURL.mu.Unlock()
+
+	if statsCalls > 1 {
+		t.Errorf("expected GetStats() to be called at most once per batch, got %d", statsCalls)
+	}
+	if totalDiscovered != 3 {
+		t.Errorf("TotalDiscovered = %d, want 3", totalDiscovered)
+	}
+	if schedCalls != 4 {
+		t.Errorf("TrySchedule calls = %d, want 4 (stopped immediately once MaxPages=3 reached)", schedCalls)
+	}
+
+	fFrontier.mu.Lock()
+	enqueued := fFrontier.enqueuedCount
+	fFrontier.mu.Unlock()
+	if enqueued != 2 {
+		t.Errorf("enqueued = %d, want 2 unique URLs (/a and /b)", enqueued)
+	}
 }

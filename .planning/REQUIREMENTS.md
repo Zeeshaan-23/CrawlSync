@@ -26,15 +26,15 @@ Requirements for completing the single-node polite/resilient crawler and transit
 
 ### Distributed Preparation & Architecture
 
-- [ ] **PREP-01**: Extract `Frontier`, `URLStore`, and `SessionStore` interfaces so single-node in-memory state can swap cleanly to distributed storage without rewriting `WorkerPool`/`Fetcher`
-- [ ] **PREP-02**: Shard downloaded HTML storage (`data/pages/`) by hash prefix to avoid flat-directory filesystem bottlenecks at scale
+- [x] **PREP-01**: Extract `Frontier`, `URLStore`, and `SessionStore` interfaces so single-node in-memory state can swap cleanly to distributed storage without rewriting `WorkerPool`/`Fetcher`
+- [x] **PREP-02**: Shard downloaded HTML storage (`data/pages/`) by hash prefix to avoid flat-directory filesystem bottlenecks at scale
+- [x] **PERF-01**: Incremental `O(1)` status counters in `URLManager.GetStats()`, `O(1)` sequence lookup for `GetBySequence`, and non-scanning `MaxPages` checks in `Controller.scheduleDiscoveredLinks` (promoted from v2 ahead of Phase 5)
 - [ ] **DIST-01**: Host-partitioned distributed frontier, Coordinator + stateless Worker nodes, task leases (`ACK`/`NACK`) with heartbeats, shared/partitioned `RobotsCache` and deduplication, and cluster observability in dashboard (exact topology finalized in Phase 5 discussion)
 
 ## v2 Requirements
 
 Deferred optimizations and non-blocking enhancements. Tracked but outside the current 5-phase path.
 
-- **PERF-01**: Incremental `O(1)` status counters in `URLManager.GetStats()` and sequence-indexed slice for `GetBySequence` / `GetFilteredURLs` (deferred from Phase 1 per user scope decision)
 - **PERF-02**: Asynchronous background checkpoint writer goroutine (snapshot in `Controller.Run`, serialize/`fsync`/rename off the event loop) (deferred from Phase 1 per user scope decision)
 - **POLITE-03**: `Sitemap:` discovery from `robots.txt` and `<base href>` / `www.` normalization policy alignment
 - **SEC-01**: Optional bearer-token / API-key authentication middleware on mutating HTTP endpoints (`/api/crawl/*`)
@@ -65,15 +65,16 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SCHED-01 | Phase 3 | Complete |
 | SCHED-02 | Phase 3 | Complete |
 | SCHED-03 | Phase 3 | Complete |
-| PREP-01 | Phase 4 | Pending |
-| PREP-02 | Phase 4 | Pending |
+| PREP-01 | Phase 4 | Complete |
+| PREP-02 | Phase 4 | Complete |
+| PERF-01 | Phase 4 | Complete |
 | DIST-01 | Phase 5 | Pending |
 
 **Coverage:**
-- v1 requirements: 11 total
-- Mapped to phases: 11
+- v1 requirements: 12 total
+- Mapped to phases: 12
 - Unmapped: 0 ✓
 
 ---
 *Requirements defined: 2026-12-12*
-*Last updated: 2026-12-12 after Phase 1 scope refinement (HTTP + SSRF only; O(1) stats & async checkpointing deferred to v2)*
+*Last updated: 2026-12-29 after Phase 4 discussion (`PERF-01` promoted from v2 into Phase 4)*

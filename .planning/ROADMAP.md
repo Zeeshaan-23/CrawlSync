@@ -12,10 +12,10 @@ CrawlSync transitions from a race-free single-node OS prototype into a productio
 
 Decimal phases appear between their surrounding integers in numeric order.
 
-- [x] **Phase 1: Fetcher Correctness & SSRF Hardening** - Classify HTTP status codes accurately and close proxy, redirect, and IPv6 recovery SSRF gaps
+- [x] **Phase 1: Fetcher Correctness & SSRF Hardening** - Classify HTTP status codes accurately and close proxy, redirect, and IPv6 recovery SSRF gaps (completed 2026-12-12)
 - [x] **Phase 2: RFC 9309 robots.txt Compliance** - Fetch, cache, and enforce per-host `robots.txt` Allow/Disallow rules and `Crawl-delay` directives (completed 2026-12-14)
 - [x] **Phase 3: Per-Domain Rate Limiting & Retry/Backoff Scheduler** - Replace flat job queues with a non-blocking `HostFrontier` for per-domain pacing and checkpointed retries (completed 2026-12-19)
-- [ ] **Phase 4: Distributed Interfaces & Storage Decoupling** - Extract `Frontier`, `URLStore`, and `SessionStore` interfaces and shard downloaded HTML storage by hash prefix
+- [x] **Phase 4: Distributed Interfaces & Storage Decoupling** - Extract `Frontier`, `URLStore`, and `SessionStore` interfaces and shard downloaded HTML storage by hash prefix (completed 2026-12-29)
 - [ ] **Phase 5: Distributed Crawling Architecture** - Scale out to a host-partitioned Coordinator and stateless Worker topology with leases and cluster observability
 
 ## Phase Details
@@ -28,11 +28,11 @@ Decimal phases appear between their surrounding integers in numeric order.
   1. Crawling URLs that return HTTP 4xx or 5xx HTML error pages never saves those pages as crawled content or marks their URLs as `completed`, and distinguishes permanent `4xx` failures from retryable `429`/`5xx` statuses.
   2. When `AllowLocal` is false, `Fetcher` ignores environment HTTP proxy settings (`Proxy: nil`) and rejects redirects whose resolved target hostname points to a disallowed or private IP before following them.
   3. Checkpoint recovery (`isDisallowedHostname` in `internal/state/recovery.go`) accurately detects and rejects portless IPv6 loopback and private literals without failing on `net.SplitHostPort`.
-**Plans**: 2 plans
+**Plans**: 2/2 plans complete
 
 Plans:
-- [ ] 01-01-PLAN.md — Go fetcher status classification, SSRF proxy/redirect hardening, and IPv6 recovery fix (`FETCH-01`, `FETCH-02`, `FETCH-03`)
-- [ ] 01-02-PLAN.md — Mock-site HTML 404/500 routes and `--strict-http-errors` CI verification (`FETCH-01`)
+- [x] 01-01-PLAN.md — Go fetcher status classification, SSRF proxy/redirect hardening, and IPv6 recovery fix (`FETCH-01`, `FETCH-02`, `FETCH-03`)
+- [x] 01-02-PLAN.md — Mock-site HTML 404/500 routes and `--strict-http-errors` CI verification (`FETCH-01`)
 
 ### Phase 2: RFC 9309 robots.txt Compliance
 **Goal**: Crawler respects site-owner `robots.txt` rules and `Crawl-delay` directives per host without stampeding origin servers or bypassing SSRF controls.
@@ -93,11 +93,22 @@ Plans:
 ### Phase 4: Distributed Interfaces & Storage Decoupling
 **Goal**: Single-node scheduling, URL deduplication, session state, and page storage are decoupled behind clean Go interfaces and scalable disk sharding with full race-free parity.
 **Depends on**: Phase 3
-**Requirements**: PREP-01, PREP-02
+**Requirements**: PREP-01, PREP-02, PERF-01
 **Success Criteria** (what must be TRUE):
-  1. `Controller`, `WorkerPool`, and `Fetcher` interact with scheduling, URL deduplication, and session state through `Frontier`, `URLStore`, and `SessionStore` interfaces while existing single-node behavior passes `go test -count=1 -race ./...`.
-  2. Downloaded HTML files under `data/pages/` are stored in hash-prefix-sharded subdirectories rather than a single flat directory, avoiding filesystem directory-entry bottlenecks at scale.
-**Plans**: 2/2 plans complete (01-01, 01-02) — Verified PASS (2026-12-12)
+  1. `Controller`, `WorkerPool`, and `CrawlerService` interact with scheduling, URL deduplication, session state, and page storage through minimal consumer-defined `Frontier`, `URLStore`, `SessionStore`, and `PageStore` interfaces while existing single-node behavior and constructors remain intact and pass `go test -count=1 -race ./...`.
+  2. Downloaded HTML files under `data/pages/` are stored in 1-level 2-hex-char hash-prefix subdirectories (`<ab>/<slug>_<hash>.html`), while `ValidateSavedPath`, checkpoint recovery, and `URLManager.Restore` continue to resume legacy flat-folder checkpoints in-place with full path traversal and symlink protections.
+  3. `URLManager.GetStats()` and `GetBySequence()` operate in `O(1)` time via incremental status counters and a sequence index, eliminating the per-link full-map scan in `Controller.scheduleDiscoveredLinks` when `MaxPages` is set.
+**Plans**: 3 plans
+
+Plans:
+**Wave 1**
+- [x] 04-01-PLAN.md — `urlmanager` incremental `O(1)` counters, `bySeq` index, `IsValidShardDir` + hardened `ValidateSavedPath`, and flat/sharded recovery tests (`PERF-01`, `PREP-02`)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 04-02-PLAN.md — `controller` `PageStore`/`LocalPageStore` sharding, consumer-defined `Frontier`/`URLStore`/`SessionStore` interfaces, backward-compatible DI, pre-loop `MaxPages` check, and `WalkDir` test updates (`PREP-01`, `PREP-02`, `PERF-01`)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 04-03-PLAN.md — Narrow read-only `server.URLStore` seam in `CrawlerService`, fake-store test, and full Phase 4 verification gate (`PREP-01`, `PREP-02`, `PERF-01`)
 
 ### Phase 5: Distributed Crawling Architecture
 **Goal**: CrawlSync scales horizontally across a Coordinator and stateless Worker nodes with host-partitioned politeness, durable task leases, and cluster observability in the dashboard.
@@ -108,7 +119,7 @@ Plans:
   2. Stateless Worker nodes claim leased crawl tasks (`ACK`/`NACK`) with heartbeats so crashed or disconnected workers have their in-flight URLs safely reclaimed and rescheduled.
   3. Shared or partitioned `RobotsCache` and atomic push-time URL deduplication prevent duplicate crawls and `/robots.txt` stampedes across worker nodes.
   4. The monitoring dashboard displays cluster-wide crawl progress, active worker nodes/heartbeats, and per-domain politeness and retry state.
-**Plans**: 2/2 plans complete (01-01, 01-02) — Verified PASS (2026-12-12)
+**Plans**: TBD (not yet planned)
 **UI hint**: yes
 
 ## Progress
@@ -118,8 +129,8 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Fetcher Correctness & SSRF Hardening | 0/TBD | Not started | - |
+| 1. Fetcher Correctness & SSRF Hardening | 2/2 | Complete    | 2026-12-12 |
 | 2. RFC 9309 robots.txt Compliance | 5/5 | Complete    | 2026-12-14 |
 | 3. Per-Domain Rate Limiting & Retry/Backoff Scheduler | 7/7 | Complete    | 2026-12-19 |
-| 4. Distributed Interfaces & Storage Decoupling | 0/TBD | Not started | - |
+| 4. Distributed Interfaces & Storage Decoupling | 3/3 | Complete    | 2026-12-29 |
 | 5. Distributed Crawling Architecture | 0/TBD | Not started | - |

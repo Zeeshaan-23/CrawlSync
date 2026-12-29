@@ -50,8 +50,10 @@ CrawlSync periodically creates **atomic checkpoints** on disk. When restarted wi
 - **Concurrent Downloading:** Multiple worker goroutines download webpages simultaneously without blocking one another.
 - **Worker Pool Management:** Bounded concurrency using a configurable pool of 1 to 20 workers, preventing memory and socket exhaustion.
 - **Configurable Link Depth Control:** Supports bounded traversal (`--max-depth N`), seed-only single-page fetches (`--max-depth 0`), and unlimited depth traversal (`--max-depth -1`), selectable from both CLI flags and the web modal.
-- **URL Discovery & State Tracking:** Tracks every URL through a strict state machine: `pending`, `in_progress`, `completed`, or `failed`.
+- **URL Discovery & State Tracking:** Tracks every URL through a strict state machine: `pending`, `in_progress`, `retrying`, `completed`, or `failed` (including `robots_blocked` attribution).
 - **Atomic Duplicate Detection:** Canonical URL normalization (lowercasing, default port removal, fragment stripping, trailing-slash normalization) combined with thread-safe test-and-set to prevent redundant downloads and infinite spider traps.
+- **RFC 9309 `robots.txt` Compliance:** Per-host `RobotsCache` with `singleflight` request deduplication, bounded 24-hour LRU caching (5-minute negative TTL), 500 KiB body cap, SSRF-safe transport, `Crawl-delay` propagation (capped at 30s), and `--ignore-robots` opt-out.
+- **Per-Domain Rate Limiting & Retry/Backoff:** Non-blocking single-owner `HostFrontier` with per-host FIFO queues, round-robin dispatch, `golang.org/x/time/rate` token buckets (`--domain-delay`, default `500ms`; `0` unthrottled), `Retry-After` honoring, and capped full-jitter exponential backoff (`--max-retries`, default `3`) persisted across pauses and checkpoints.
 - **Streaming HTML Tokenization:** High-speed streaming HTML tokenization using `golang.org/x/net/html` to extract links without loading entire document object models into memory.
 - **HTTP Status Classification:** Distinguishes `2xx` successes from permanent `4xx` failures and retryable `429`/`5xx` responses (tracking `Retryable` / `RetryAfter` metadata), never saving HTTP error HTML bodies as completed pages.
 - **Atomic Checkpointing & Backup Rollback:** Checkpoint snapshots are written to uniquely named temporary files, flushed to disk via `fsync`, staged cleanly with `checkpoint.prev.json` backup rotation (rolling back automatically if a rename fails), and swapped via atomic `os.Rename`.
@@ -136,6 +138,9 @@ CrawlSync uses Go's standard library almost exclusively, avoiding unnecessary de
 | **`sync.WaitGroup`** | Thread barrier synchronization ensuring all active worker goroutines drain cleanly before shutdown. |
 | **`net/http` & `net/url`** | Production-grade HTTP client with TCP connection pooling (Keep-Alive), request timeouts, and RFC 3986 URI normalization. |
 | **`golang.org/x/net/html`** | Streaming HTML tokenization parser used to extract `<a href>` links efficiently without memory-heavy DOM trees. |
+| **`github.com/temoto/robotstxt`** | RFC 9309 `robots.txt` parser powering per-host Allow/Disallow and `Crawl-delay` enforcement. |
+| **`golang.org/x/sync/singleflight`** | Coalesces concurrent `/robots.txt` fetches per host to prevent origin stampedes. |
+| **`golang.org/x/time/rate`** | Per-domain token-bucket rate limiter pacing concurrent workers inside `HostFrontier`. |
 | **`encoding/json`** | Serialization engine for structured checkpoint persistence and REST API payloads. |
 | **`os` & `syscall`** | Low-level filesystem operations: `os.Rename` for atomic file replacement, `file.Sync()` for `fsync` disk durability, and OS signal trapping. |
 | **Python Standard Library** | Provides `http.server.ThreadingHTTPServer` powering the local 37-page delayed test website (`testsite/server.py`) and automated E2E harness (`scripts/run_e2e_mock.py`). |
@@ -243,7 +248,7 @@ cd crawlsync
 ```
 
 ### 2. Download Go Dependencies
-CrawlSync uses standard Go modules. Download the single external dependency (`golang.org/x/net`):
+CrawlSync uses standard Go modules with minimal focused dependencies (`golang.org/x/net`, `github.com/temoto/robotstxt`, `golang.org/x/sync`, `golang.org/x/time`):
 ```bash
 go mod download
 ```
@@ -565,7 +570,7 @@ CrawlSync began as a single-node Operating Systems concurrency prototype and sti
 1. **No JavaScript Execution:** CrawlSync downloads raw HTML over HTTP/HTTPS. It does not run a headless browser engine (such as Chromium) and cannot execute client-side single-page applications that render content dynamically via client-side JavaScript.
 2. **Single-Node Channel Coordination:** Workers currently coordinate via in-memory Go channels and lock-protected registries on a single machine; multi-node distributed scheduling is planned in the upcoming roadmap below.
 3. **HTML-Only Fetcher Scope:** Today `Fetcher.Fetch` filters responses to HTML content (`text/html`, `application/xhtml+xml`) so non-HTML assets (images, PDFs, binaries) are skipped until asset-export milestones.
-4. **Politeness Features In Progress:** `robots.txt` directive enforcement and per-domain rate limiting / exponential backoff are specified in the active development roadmap and are not yet enabled in the runtime engine.
+4. **Flat Page Storage & Scan-Based Stats:** Downloaded HTML files currently live in a single flat `data/pages/` directory (hash-prefix sharding planned in Phase 4), and `URLManager.GetStats()` scans all tracked URLs per call (`PERF-01`).
 
 ---
 
@@ -580,12 +585,13 @@ Following the completed OS assignment prototype, CrawlSync is being systematical
 - **Depth Semantics (`--max-depth`):** Added full support for `0` (seed-only single-page crawl) and `-1` (unlimited depth), preserved cleanly across checkpoint resume and exposed via the REST API and dashboard modal.
 - **Refined Monitoring Console & Automated CI:** Redesigned the embedded dashboard around a calm graphite operational layout with accessible controls (`Escape` modal dismissal, dynamic host:port reporting) and established repeatable CI checks (`scripts/ci.ps1` and `.github/workflows/ci.yml`).
 
+- **RFC 9309 `robots.txt` Compliance (Phase 2):** Per-host `RobotsCache` (`internal/fetcher/robots.go`) with `singleflight` request deduplication, bounded 1,024-host LRU caching (24h positive / 5m negative TTL), 500 KiB body cap, SSRF-safe transport, `Allow`/`Disallow` rule matching (`4xx` allow-all, `5xx`/timeout fail-closed), 30s-capped `Crawl-delay` extraction, `robots_blocked` stats/DTOs, and `--ignore-robots` opt-out.
+- **Per-Domain Rate Limiting & Retry/Backoff Scheduler (Phase 3):** Single-owner `HostFrontier` (`internal/controller/frontier.go`) with per-host FIFO queues, round-robin dispatch, `golang.org/x/time/rate` token buckets (`--domain-delay`, default `500ms`), `Retry-After` honoring, capped full-jitter exponential backoff (`--max-retries`, default `3`), `retrying` URL status persisted across pause/resume and checkpoints, and dashboard KPI/chart/filter visibility.
+
 ### Planned Engineering Roadmap
-1. **RFC 9309 `robots.txt` Compliance (Next):** Per-host `RobotsCache` with `singleflight` request deduplication, bounded 24h LRU caching, 500 KiB body cap, `Allow`/`Disallow` rule matching (`4xx` allow-all, `5xx`/timeout fail-closed), bounded `Crawl-delay` extraction, blocked URL counters, and `-ignore-robots` opt-out.
-2. **Per-Domain Rate Limiting & Retry Scheduler:** Replace the flat pending queue with a non-blocking single-owner `HostFrontier` using per-domain token buckets and checkpointed jittered exponential backoff (`Retry-After` honoring for `429`/`503`/timeouts) so slow domains never stall unrelated hosts or pause/stop latency.
-3. **Storage Decoupling & Filesystem Sharding:** Extract `Frontier`, `URLStore`, and `SessionStore` interfaces so in-memory stores can swap cleanly for persistent backends, and shard `data/pages/` into hash-prefixed directories to eliminate flat-directory filesystem bottlenecks at scale.
-4. **Distributed Crawling Architecture:** Scale out horizontally with a host-partitioned Coordinator and stateless Worker nodes coordinated via task leases (`ACK`/`NACK`), worker heartbeats, shared `robots.txt`/deduplication state, and cluster-wide monitoring in the dashboard.
-5. **Long-Term Application & Optimization Goals:** Evolve the engine into a generalized **Any-Site to Markdown + Images ZIP** web exporter backed by persistent SQL (`SQLite`/`PostgreSQL`) metadata and object storage, alongside `O(1)` incremental telemetry counters, asynchronous background checkpointing, `Sitemap:` discovery, and optional API authentication.
+1. **Storage Decoupling & Filesystem Sharding (Next — Phase 4):** Extract `Frontier`, `URLStore`, and `SessionStore` interfaces so in-memory stores can swap cleanly for persistent backends, and shard `data/pages/` into hash-prefixed directories to eliminate flat-directory filesystem bottlenecks at scale.
+2. **Distributed Crawling Architecture (Phase 5):** Scale out horizontally with a host-partitioned Coordinator and stateless Worker nodes coordinated via task leases (`ACK`/`NACK`), worker heartbeats, shared `robots.txt`/deduplication state, and cluster-wide monitoring in the dashboard.
+3. **Long-Term Application & Optimization Goals:** Evolve the engine into a generalized **Any-Site to Markdown + Images ZIP** web exporter backed by persistent SQL (`SQLite`/`PostgreSQL`) metadata and object storage, alongside `O(1)` incremental telemetry counters (`PERF-01`), asynchronous background checkpointing (`PERF-02`), `Sitemap:` discovery, and optional API authentication.
 
 ---
 

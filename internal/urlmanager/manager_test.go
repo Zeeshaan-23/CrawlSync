@@ -666,3 +666,417 @@ func TestURLManager_RetryingLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("Restore(RetryFailed=true) demoted failed item mismatch: %+v", fItem2)
 	}
 }
+
+func scanStatsOracle(m *Manager) Stats {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var oracle Stats
+	oracle.TotalDiscovered = len(m.urls)
+	for _, item := range m.urls {
+		tallyItemStatus(&oracle, item)
+	}
+	return oracle
+}
+
+func assertStatsParity(t *testing.T, step string, m *Manager) {
+	t.Helper()
+	want := scanStatsOracle(m)
+	got := m.GetStats()
+	if got != want {
+		t.Fatalf("%s: GetStats() = %+v, oracle = %+v", step, got, want)
+	}
+	snap := m.Snapshot()
+	if snap.Stats != want {
+		t.Fatalf("%s: Snapshot().Stats = %+v, oracle = %+v", step, snap.Stats, want)
+	}
+	statusSum := got.Pending + got.InProgress + got.Retrying + got.Completed + got.Failed
+	if got.TotalDiscovered != statusSum {
+		t.Fatalf("%s: TotalDiscovered=%d != status sum=%d (%+v)", step, got.TotalDiscovered, statusSum, got)
+	}
+	if got.RobotsBlocked < 0 || got.RobotsBlocked > got.Failed {
+		t.Fatalf("%s: invalid RobotsBlocked=%d (Failed=%d)", step, got.RobotsBlocked, got.Failed)
+	}
+}
+
+func TestURLManager_IncrementalStatsParity(t *testing.T) {
+	mgr := NewManager()
+	assertStatsParity(t, "initial", mgr)
+
+	_, u1, err := mgr.TrySchedule("https://example.com/1", 0)
+	if err != nil {
+		t.Fatalf("TrySchedule u1 failed: %v", err)
+	}
+	assertStatsParity(t, "schedule u1", mgr)
+
+	// Duplicate must not alter counters
+	schedDup, _, err := mgr.TrySchedule("https://example.com/1#frag", 0)
+	if err != nil || schedDup {
+		t.Fatalf("expected duplicate u1 to be ignored, got sched=%t err=%v", schedDup, err)
+	}
+	assertStatsParity(t, "duplicate u1", mgr)
+
+	_, u2, _ := mgr.TrySchedule("https://example.com/2", 1)
+	_, u3, _ := mgr.TrySchedule("https://example.com/3", 1)
+	_, u4, _ := mgr.TrySchedule("https://example.com/4", 1)
+	assertStatsParity(t, "schedule u2-u4", mgr)
+
+	if err := mgr.MarkInProgress(u1); err != nil {
+		t.Fatalf("MarkInProgress u1 failed: %v", err)
+	}
+	assertStatsParity(t, "u1 in_progress", mgr)
+
+	if err := mgr.MarkCompletedWithMetadata(u1, 200, 128, 10*time.Millisecond, "u1.html"); err != nil {
+		t.Fatalf("MarkCompletedWithMetadata u1 failed: %v", err)
+	}
+	assertStatsParity(t, "u1 completed", mgr)
+
+	// Mark u2 failed with robots prefix
+	if err := mgr.MarkFailed(u2, 0, fmt.Errorf("%s: rule /2", RobotsBlockedErrorPrefix)); err != nil {
+		t.Fatalf("MarkFailed u2 robots failed: %v", err)
+	}
+	assertStatsParity(t, "u2 failed robots", mgr)
+	if got := mgr.GetStats(); got.RobotsBlocked != 1 {
+		t.Fatalf("expected RobotsBlocked=1, got %+v", got)
+	}
+
+	// MarkFailed with err == nil preserves RobotsBlockedErrorPrefix and must keep RobotsBlocked == 1
+	if err := mgr.MarkFailed(u2, 403, nil); err != nil {
+		t.Fatalf("MarkFailed u2 nil err failed: %v", err)
+	}
+	assertStatsParity(t, "u2 failed nil err preserves robots", mgr)
+	if got := mgr.GetStats(); got.RobotsBlocked != 1 || got.Failed != 1 {
+		t.Fatalf("expected Failed=1 RobotsBlocked=1 after err==nil, got %+v", got)
+	}
+
+	// Overwriting robots error with non-robots error must decrement RobotsBlocked
+	if err := mgr.MarkFailed(u2, 404, errors.New("HTTP 404")); err != nil {
+		t.Fatalf("MarkFailed u2 non-robots failed: %v", err)
+	}
+	assertStatsParity(t, "u2 failed overwrite non-robots", mgr)
+	if got := mgr.GetStats(); got.RobotsBlocked != 0 || got.Failed != 1 {
+		t.Fatalf("expected Failed=1 RobotsBlocked=0 after overwrite, got %+v", got)
+	}
+
+	// MarkRetrying then MarkFailed with nil err (non-robots)
+	if err := mgr.MarkRetrying(u3, 503, errors.New("HTTP 503"), 1, time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("MarkRetrying u3 failed: %v", err)
+	}
+	assertStatsParity(t, "u3 retrying", mgr)
+
+	// MarkRetrying with robots error cleared via MarkCompletedWithMetadata
+	if err := mgr.MarkFailed(u4, 0, fmt.Errorf("%s: disallow", RobotsBlockedErrorPrefix)); err != nil {
+		t.Fatalf("MarkFailed u4 robots failed: %v", err)
+	}
+	assertStatsParity(t, "u4 failed robots", mgr)
+	if err := mgr.MarkRetrying(u4, 503, nil, 1, time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("MarkRetrying u4 nil err failed: %v", err)
+	}
+	assertStatsParity(t, "u4 retrying cleared error", mgr)
+	if got := mgr.GetStats(); got.RobotsBlocked != 0 || got.Retrying != 2 {
+		t.Fatalf("expected Retrying=2 RobotsBlocked=0, got %+v", got)
+	}
+
+	// Restore parity: in_progress demotion, missing/valid completed, RetryFailed, and duplicate Normalized cleanup
+	storageDir := t.TempDir()
+	validFile := filepath.Join(storageDir, "ok.html")
+	if err := os.WriteFile(validFile, []byte("<html>ok</html>"), 0644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	now := time.Now().UTC()
+	nextRetry := now.Add(5 * time.Second)
+	records := []URLItem{
+		{Sequence: 1, URL: "https://example.com/inprog", Normalized: "https://example.com/inprog", Status: StatusInProgress},
+		{Sequence: 2, URL: "https://example.com/missing", Normalized: "https://example.com/missing", Status: StatusCompleted, SavedPath: filepath.Join(storageDir, "nope.html")},
+		{Sequence: 3, URL: "https://example.com/ok", Normalized: "https://example.com/ok", Status: StatusCompleted, SavedPath: validFile},
+		{Sequence: 4, URL: "https://example.com/retry", Normalized: "https://example.com/retry", Status: StatusRetrying, RetryCount: 1, NextRetryAt: &nextRetry},
+		// Duplicate Normalized: first is robots-blocked failed, second overwrites as pending
+		{Sequence: 5, URL: "https://example.com/dup", Normalized: "https://example.com/dup", Status: StatusFailed, ErrorMessage: RobotsBlockedErrorPrefix + ": first"},
+		{Sequence: 6, URL: "https://example.com/dup", Normalized: "https://example.com/dup", Status: StatusPending},
+		// Preserved robots-blocked failed record
+		{Sequence: 7, URL: "https://example.com/rob", Normalized: "https://example.com/rob", Status: StatusFailed, ErrorMessage: RobotsBlockedErrorPrefix + ": rule"},
+	}
+
+	restoredKeep := NewManager()
+	if err := restoredKeep.Restore(records, RestoreOptions{StorageDir: storageDir, RetryFailed: false}); err != nil {
+		t.Fatalf("Restore(RetryFailed=false) failed: %v", err)
+	}
+	assertStatsParity(t, "restore RetryFailed=false", restoredKeep)
+	wantKeep := Stats{TotalDiscovered: 6, Pending: 3, Completed: 1, Retrying: 1, Failed: 1, RobotsBlocked: 1}
+	if got := restoredKeep.GetStats(); got != wantKeep {
+		t.Fatalf("Restore(RetryFailed=false) stats = %+v, want %+v", got, wantKeep)
+	}
+
+	restoredRetry := NewManager()
+	if err := restoredRetry.Restore(records, RestoreOptions{StorageDir: storageDir, RetryFailed: true}); err != nil {
+		t.Fatalf("Restore(RetryFailed=true) failed: %v", err)
+	}
+	assertStatsParity(t, "restore RetryFailed=true", restoredRetry)
+	wantRetry := Stats{TotalDiscovered: 6, Pending: 4, Completed: 1, Retrying: 1, Failed: 0, RobotsBlocked: 0}
+	if got := restoredRetry.GetStats(); got != wantRetry {
+		t.Fatalf("Restore(RetryFailed=true) stats = %+v, want %+v", got, wantRetry)
+	}
+}
+
+func TestURLManager_BySequenceIndex(t *testing.T) {
+	mgr := NewManager()
+
+	// Non-positive and missing sequence lookups
+	for _, seq := range []int64{-10, -1, 0, 1, 999} {
+		if item, ok := mgr.GetBySequence(seq); ok || item != nil {
+			t.Fatalf("GetBySequence(%d) = (%+v, %t), want (nil, false)", seq, item, ok)
+		}
+	}
+
+	// Contiguous scheduled items
+	_, u1, _ := mgr.TrySchedule("https://example.com/a", 0)
+	_, u2, _ := mgr.TrySchedule("https://example.com/b", 1)
+	item1, ok := mgr.GetBySequence(1)
+	if !ok || item1.Normalized != u1 || item1.Sequence != 1 {
+		t.Fatalf("GetBySequence(1) = (%+v, %t), want %s", item1, ok, u1)
+	}
+	item2, ok := mgr.GetBySequence(2)
+	if !ok || item2.Normalized != u2 || item2.Sequence != 2 {
+		t.Fatalf("GetBySequence(2) = (%+v, %t), want %s", item2, ok, u2)
+	}
+
+	// Restore with sparse/high sequence ID, seq <= 0, and duplicate Normalized cleanup
+	const highSeq int64 = 1_000_000_000
+	baseRetry := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	records := []URLItem{
+		{Sequence: 0, URL: "https://example.com/zero", Normalized: "https://example.com/zero", Status: StatusPending},
+		{Sequence: -5, URL: "https://example.com/neg", Normalized: "https://example.com/neg", Status: StatusPending},
+		{Sequence: 10, URL: "https://example.com/dup", Normalized: "https://example.com/dup", Status: StatusPending},
+		{Sequence: 20, URL: "https://example.com/dup", Normalized: "https://example.com/dup", Status: StatusRetrying, NextRetryAt: &baseRetry},
+		{Sequence: highSeq, URL: "https://example.com/high", Normalized: "https://example.com/high", Status: StatusPending},
+	}
+	if err := mgr.Restore(records, RestoreOptions{}); err != nil {
+		t.Fatalf("Restore failed: %v", err)
+	}
+
+	if item, ok := mgr.GetBySequence(0); ok || item != nil {
+		t.Fatalf("expected seq 0 skipped, got (%+v, %t)", item, ok)
+	}
+	if item, ok := mgr.GetBySequence(-5); ok || item != nil {
+		t.Fatalf("expected seq -5 skipped, got (%+v, %t)", item, ok)
+	}
+	// Stale seq 10 removed when duplicate Normalized replaced by seq 20
+	if item, ok := mgr.GetBySequence(10); ok || item != nil {
+		t.Fatalf("expected stale seq 10 removed on duplicate Normalized, got (%+v, %t)", item, ok)
+	}
+	dupItem, ok := mgr.GetBySequence(20)
+	if !ok || dupItem.Normalized != "https://example.com/dup" || dupItem.NextRetryAt == nil {
+		t.Fatalf("GetBySequence(20) = (%+v, %t), unexpected", dupItem, ok)
+	}
+	// Deep-copy isolation of NextRetryAt
+	*dupItem.NextRetryAt = baseRetry.Add(48 * time.Hour)
+	dupCheck, _ := mgr.GetBySequence(20)
+	if !dupCheck.NextRetryAt.Equal(baseRetry) {
+		t.Fatalf("mutating GetBySequence copy leaked into manager: got %v want %v", dupCheck.NextRetryAt, baseRetry)
+	}
+
+	highItem, ok := mgr.GetBySequence(highSeq)
+	if !ok || highItem.Normalized != "https://example.com/high" {
+		t.Fatalf("GetBySequence(%d) = (%+v, %t), want high", highSeq, highItem, ok)
+	}
+	// Next scheduled URL uses highSeq + 1
+	_, uNew, err := mgr.TrySchedule("https://example.com/after-high", 1)
+	if err != nil {
+		t.Fatalf("TrySchedule after-high failed: %v", err)
+	}
+	afterHigh, ok := mgr.GetBySequence(highSeq + 1)
+	if !ok || afterHigh.Normalized != uNew {
+		t.Fatalf("GetBySequence(%d) = (%+v, %t), want %s", highSeq+1, afterHigh, ok, uNew)
+	}
+
+	// Concurrent reads/writes under -race
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				if id%2 == 0 {
+					_, _, _ = mgr.TrySchedule(fmt.Sprintf("https://example.com/c/%d/%d", id, i), 1)
+					mgr.ShiftRetryingNextRetryAt(time.Millisecond)
+				} else {
+					_, _ = mgr.GetBySequence(20)
+					_, _ = mgr.GetBySequence(highSeq)
+					_, _ = mgr.GetBySequence(int64(i%5 - 1))
+					_ = mgr.GetStats()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	assertStatsParity(t, "after concurrent bySeq stress", mgr)
+}
+
+func newBenchManager(n int) *Manager {
+	mgr := NewManager()
+	records := make([]URLItem, n)
+	for i := 0; i < n; i++ {
+		u := fmt.Sprintf("https://example.com/page/%d", i)
+		records[i] = URLItem{
+			Sequence:   int64(i + 1),
+			URL:        u,
+			Normalized: u,
+			Status:     StatusPending,
+			Depth:      1,
+		}
+	}
+	_ = mgr.Restore(records, RestoreOptions{})
+	return mgr
+}
+
+func BenchmarkGetStats(b *testing.B) {
+	mgr := newBenchManager(10000)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = mgr.GetStats()
+	}
+}
+
+func BenchmarkGetBySequence(b *testing.B) {
+	const count = 10000
+	mgr := newBenchManager(count)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = mgr.GetBySequence(int64((i % count) + 1))
+	}
+}
+
+func TestValidateSavedPath_ShardedAndSecurity(t *testing.T) {
+	t.Run("IsValidShardDir", func(t *testing.T) {
+		valid := []string{"00", "09", "9a", "af", "ff", "a1", "0f", "7c"}
+		for _, s := range valid {
+			if !IsValidShardDir(s) {
+				t.Errorf("IsValidShardDir(%q) = false, want true", s)
+			}
+		}
+		invalid := []string{"", "a", "abc", "AA", "A0", "0F", "gg", "g0", "a ", " a", "a/", "/a", `a\`, "..", "."}
+		for _, s := range invalid {
+			if IsValidShardDir(s) {
+				t.Errorf("IsValidShardDir(%q) = true, want false", s)
+			}
+		}
+	})
+
+	storageDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.html")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0644); err != nil {
+		t.Fatalf("WriteFile outsideFile failed: %v", err)
+	}
+
+	t.Run("ValidLayouts", func(t *testing.T) {
+		nonExistentStorage := filepath.Join(storageDir, "does-not-exist-yet")
+		validCases := []struct {
+			name    string
+			storage string
+			saved   string
+		}{
+			{"FlatLegacy", storageDir, filepath.Join(storageDir, "page.html")},
+			{"DotDotPrefixFilename", storageDir, filepath.Join(storageDir, "..page.html")},
+			{"ShardDepth1", storageDir, filepath.Join(storageDir, "a1", "page.html")},
+			{"ShardDepth1Backslash", storageDir, strings.ReplaceAll(filepath.Join(storageDir, "0f", "page.html"), "/", `\`)},
+			{"ShardDotDotPrefixFilename", storageDir, filepath.Join(storageDir, "ff", "..hidden.html")},
+			{"NonExistentStorageFlat", nonExistentStorage, filepath.Join(nonExistentStorage, "page.html")},
+			{"NonExistentStorageShard", nonExistentStorage, filepath.Join(nonExistentStorage, "ab", "page.html")},
+		}
+		for _, tc := range validCases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := ValidateSavedPath(tc.storage, tc.saved)
+				if err != nil {
+					t.Fatalf("ValidateSavedPath(%q, %q) unexpected error: %v", tc.storage, tc.saved, err)
+				}
+				if got == "" {
+					t.Fatalf("ValidateSavedPath(%q, %q) returned empty path", tc.storage, tc.saved)
+				}
+			})
+		}
+	})
+
+	t.Run("RejectedLayouts", func(t *testing.T) {
+		invalidCases := []struct {
+			name  string
+			saved string
+		}{
+			{"Empty", ""},
+			{"WhitespaceOnly", "   \t  "},
+			{"TrailingForwardSlashShard", filepath.Join(storageDir, "ab") + "/"},
+			{"TrailingBackslashShard", filepath.Join(storageDir, "ab") + `\`},
+			{"TrailingForwardSlashFile", filepath.Join(storageDir, "page.html") + "/"},
+			{"UppercaseShard", filepath.Join(storageDir, "AA", "page.html")},
+			{"NonHexShard", filepath.Join(storageDir, "gg", "page.html")},
+			{"ShortShard", filepath.Join(storageDir, "a", "page.html")},
+			{"LongShard", filepath.Join(storageDir, "abc", "page.html")},
+			{"Depth2", filepath.Join(storageDir, "ab", "cd", "page.html")},
+			{"ParentTraversal", filepath.Join(storageDir, "..", "secret.html")},
+			{"WindowsTraversal", storageDir + `\..\..\windows\system.ini`},
+			{"AbsoluteEscape", outsideFile},
+			{"StorageDirItself", storageDir},
+		}
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ValidateSavedPath(storageDir, tc.saved)
+				if err == nil {
+					t.Fatalf("ValidateSavedPath(%q, %q) expected error, got nil", storageDir, tc.saved)
+				}
+				if !strings.Contains(err.Error(), "security violation:") {
+					t.Fatalf("ValidateSavedPath(%q, %q) error %q missing 'security violation:'", storageDir, tc.saved, err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("SymlinkRejections", func(t *testing.T) {
+		// Symlinked shard directory pointing outside storage
+		shardLink := filepath.Join(storageDir, "ab")
+		if err := os.Symlink(outsideDir, shardLink); err != nil {
+			t.Skipf("os.Symlink not permitted in this environment (%v); skipping symlink subtests", err)
+		}
+		if _, err := ValidateSavedPath(storageDir, filepath.Join(shardLink, "secret.html")); err == nil {
+			t.Fatal("expected symlinked shard dir to be rejected")
+		} else if !strings.Contains(err.Error(), "security violation:") || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("unexpected error for symlinked shard dir: %v", err)
+		}
+
+		// Symlinked target file inside valid shard pointing outside storage
+		validShard := filepath.Join(storageDir, "cd")
+		if err := os.MkdirAll(validShard, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		fileLink := filepath.Join(validShard, "page.html")
+		if err := os.Symlink(outsideFile, fileLink); err != nil {
+			t.Fatalf("os.Symlink fileLink failed: %v", err)
+		}
+		if _, err := ValidateSavedPath(storageDir, fileLink); err == nil {
+			t.Fatal("expected symlinked file inside shard to be rejected")
+		} else if !strings.Contains(err.Error(), "security violation:") || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("unexpected error for symlinked file: %v", err)
+		}
+
+		// Dangling symlink shard directory
+		danglingShard := filepath.Join(storageDir, "ef")
+		if err := os.Symlink(filepath.Join(outsideDir, "missing-dir"), danglingShard); err != nil {
+			t.Fatalf("os.Symlink danglingShard failed: %v", err)
+		}
+		if _, err := ValidateSavedPath(storageDir, filepath.Join(danglingShard, "page.html")); err == nil {
+			t.Fatal("expected dangling shard symlink to be rejected")
+		} else if !strings.Contains(err.Error(), "security violation:") || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("unexpected error for dangling shard symlink: %v", err)
+		}
+
+		// Dangling symlink target file inside valid shard
+		danglingFile := filepath.Join(validShard, "dangling.html")
+		if err := os.Symlink(filepath.Join(outsideDir, "missing.html"), danglingFile); err != nil {
+			t.Fatalf("os.Symlink danglingFile failed: %v", err)
+		}
+		if _, err := ValidateSavedPath(storageDir, danglingFile); err == nil {
+			t.Fatal("expected dangling file symlink to be rejected")
+		} else if !strings.Contains(err.Error(), "security violation:") || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("unexpected error for dangling file symlink: %v", err)
+		}
+	})
+}

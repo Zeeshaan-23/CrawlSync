@@ -1419,3 +1419,199 @@ func TestService_ResumePreservesDomainDelayAndMaxRetries(t *testing.T) {
 		}
 	})
 }
+
+type fakeServiceURLStore struct {
+	mu             sync.Mutex
+	stats          urlmanager.Stats
+	items          []urlmanager.URLItem
+	total          int
+	filtered       int
+	lastFilterOpts urlmanager.URLFilterOptions
+	bySeq          map[int64]urlmanager.URLItem
+	getStatsCalls  int
+	getURLsCalls   int
+	getBySeqCalls  int
+}
+
+var _ URLStore = (*fakeServiceURLStore)(nil)
+
+func (f *fakeServiceURLStore) GetStats() urlmanager.Stats {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getStatsCalls++
+	return f.stats
+}
+
+func (f *fakeServiceURLStore) GetFilteredURLs(opts urlmanager.URLFilterOptions) (items []urlmanager.URLItem, total int, filtered int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getURLsCalls++
+	recorded := opts
+	if opts.Status != nil {
+		st := *opts.Status
+		recorded.Status = &st
+	}
+	if opts.Depth != nil {
+		d := *opts.Depth
+		recorded.Depth = &d
+	}
+	f.lastFilterOpts = recorded
+
+	out := make([]urlmanager.URLItem, len(f.items))
+	for i := range f.items {
+		cp := f.items[i]
+		if f.items[i].NextRetryAt != nil {
+			t := *f.items[i].NextRetryAt
+			cp.NextRetryAt = &t
+		}
+		out[i] = cp
+	}
+	return out, f.total, f.filtered
+}
+
+func (f *fakeServiceURLStore) GetBySequence(seq int64) (*urlmanager.URLItem, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getBySeqCalls++
+	item, ok := f.bySeq[seq]
+	if !ok {
+		return nil, false
+	}
+	cp := item
+	if item.NextRetryAt != nil {
+		t := *item.NextRetryAt
+		cp.NextRetryAt = &t
+	}
+	return &cp, true
+}
+
+func TestService_URLStoreInterface(t *testing.T) {
+	retryAt := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	wantItem := urlmanager.URLItem{
+		Sequence:    42,
+		URL:         "https://example.com/a",
+		Normalized:  "https://example.com/a",
+		Status:      urlmanager.StatusRetrying,
+		Depth:       1,
+		RetryCount:  2,
+		NextRetryAt: &retryAt,
+	}
+	wantStats := urlmanager.Stats{
+		TotalDiscovered: 10,
+		Pending:         2,
+		InProgress:      1,
+		Retrying:        3,
+		Completed:       3,
+		Failed:          1,
+		RobotsBlocked:   1,
+	}
+
+	fake := &fakeServiceURLStore{
+		stats:    wantStats,
+		items:    []urlmanager.URLItem{wantItem},
+		total:    10,
+		filtered: 1,
+		bySeq: map[int64]urlmanager.URLItem{
+			42: wantItem,
+		},
+	}
+
+	svc := NewCrawlerService(ServiceOptions{})
+	svc.mu.Lock()
+	svc.activeManager = fake
+	svc.mu.Unlock()
+
+	gotStats, err := svc.GetStats()
+	if err != nil {
+		t.Fatalf("GetStats failed: %v", err)
+	}
+	if gotStats != wantStats {
+		t.Fatalf("GetStats = %+v, want %+v", gotStats, wantStats)
+	}
+
+	wantStatus := urlmanager.StatusRetrying
+	wantDepth := 1
+	opts := urlmanager.URLFilterOptions{
+		Status: &wantStatus,
+		Depth:  &wantDepth,
+		Offset: 2,
+		Limit:  5,
+		SortBy: "seq_desc",
+	}
+
+	items, total, filtered, err := svc.GetURLs(opts)
+	if err != nil {
+		t.Fatalf("GetURLs failed: %v", err)
+	}
+	if total != 10 || filtered != 1 || len(items) != 1 {
+		t.Fatalf("GetURLs = (len=%d, total=%d, filtered=%d), want (1, 10, 1)", len(items), total, filtered)
+	}
+	if items[0].Sequence != 42 || items[0].Normalized != wantItem.Normalized || items[0].NextRetryAt == nil || !items[0].NextRetryAt.Equal(retryAt) {
+		t.Fatalf("GetURLs item = %+v, want %+v", items[0], wantItem)
+	}
+
+	fake.mu.Lock()
+	forwarded := fake.lastFilterOpts
+	fake.mu.Unlock()
+	if forwarded.Status == nil || *forwarded.Status != wantStatus ||
+		forwarded.Depth == nil || *forwarded.Depth != wantDepth ||
+		forwarded.Offset != opts.Offset ||
+		forwarded.Limit != opts.Limit ||
+		forwarded.SortBy != opts.SortBy {
+		t.Fatalf("GetURLs did not forward opts accurately: got %+v, want %+v", forwarded, opts)
+	}
+
+	found, err := svc.GetURLBySequence(42)
+	if err != nil {
+		t.Fatalf("GetURLBySequence(42) failed: %v", err)
+	}
+	if found == nil || found.Sequence != 42 || found.URL != wantItem.URL || found.RetryCount != 2 || found.NextRetryAt == nil || !found.NextRetryAt.Equal(retryAt) {
+		t.Fatalf("GetURLBySequence(42) = %+v, want %+v", found, wantItem)
+	}
+
+	missing, err := svc.GetURLBySequence(999)
+	if !errors.Is(err, ErrURLNotFound) || missing != nil {
+		t.Fatalf("GetURLBySequence(999) = (%+v, %v), want (nil, ErrURLNotFound)", missing, err)
+	}
+
+	const readers = 8
+	const iterations = 50
+	var wg sync.WaitGroup
+	wg.Add(readers)
+	for i := 0; i < readers; i++ {
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				st, err := svc.GetStats()
+				if err != nil || st != wantStats {
+					t.Errorf("concurrent GetStats = (%+v, %v), want (%+v, nil)", st, err, wantStats)
+				}
+				gotItems, gotTotal, gotFiltered, err := svc.GetURLs(opts)
+				if err != nil || gotTotal != 10 || gotFiltered != 1 || len(gotItems) != 1 || gotItems[0].Sequence != 42 {
+					t.Errorf("concurrent GetURLs = (len=%d, total=%d, filtered=%d, err=%v)", len(gotItems), gotTotal, gotFiltered, err)
+				}
+				item, err := svc.GetURLBySequence(42)
+				if err != nil || item == nil || item.Sequence != 42 {
+					t.Errorf("concurrent GetURLBySequence(42) = (%+v, %v)", item, err)
+				}
+				miss, err := svc.GetURLBySequence(999)
+				if !errors.Is(err, ErrURLNotFound) || miss != nil {
+					t.Errorf("concurrent GetURLBySequence(999) = (%+v, %v)", miss, err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.getStatsCalls != 1+readers*iterations {
+		t.Errorf("getStatsCalls = %d, want %d", fake.getStatsCalls, 1+readers*iterations)
+	}
+	if fake.getURLsCalls != 1+readers*iterations {
+		t.Errorf("getURLsCalls = %d, want %d", fake.getURLsCalls, 1+readers*iterations)
+	}
+	if fake.getBySeqCalls != 2+readers*iterations*2 {
+		t.Errorf("getBySeqCalls = %d, want %d", fake.getBySeqCalls, 2+readers*iterations*2)
+	}
+}

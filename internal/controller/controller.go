@@ -115,13 +115,14 @@ func (cfg Config) EffectiveMaxRetries() int {
 // select multiplexer. If the jobs channel is full or the controller is paused, the controller
 // does not block; it remains continuously ready to drain the results channel and handle control requests.
 type Controller struct {
-	config            Config
-	sessionID         string
-	urlManager        *urlmanager.Manager
-	checkpointManager *state.CheckpointManager
-	workerPool        *WorkerPool
-	fetcher           *fetcher.Fetcher
-	robotsCache       *fetcher.RobotsCache
+	config          Config
+	sessionID       string
+	urlStore        URLStore
+	sessionStore    SessionStore
+	frontierFactory func(userDelay time.Duration, respectRobots bool, workerCount int) Frontier
+	workerPool      *WorkerPool
+	fetcher         *fetcher.Fetcher
+	robotsCache     *fetcher.RobotsCache
 
 	// Synchronization & Goroutine management
 	wg sync.WaitGroup
@@ -139,8 +140,18 @@ type Controller struct {
 	isResumed         bool
 }
 
-// NewController creates and initializes a Controller with its components.
+// NewController creates and initializes a Controller with its default single-node components.
 func NewController(cfg Config, mgr *urlmanager.Manager) (*Controller, error) {
+	var deps Deps
+	if mgr != nil {
+		deps.URLStore = mgr
+	}
+	return NewControllerWithDeps(cfg, deps)
+}
+
+// NewControllerWithDeps creates and initializes a Controller with optional injected dependencies.
+// Any nil field in deps defaults to its single-node implementation.
+func NewControllerWithDeps(cfg Config, deps Deps) (*Controller, error) {
 	if cfg.WorkerCount < 1 {
 		cfg.WorkerCount = 1
 	}
@@ -156,8 +167,27 @@ func NewController(cfg Config, mgr *urlmanager.Manager) (*Controller, error) {
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 10 * time.Second
 	}
-	if mgr == nil {
-		mgr = urlmanager.NewManager()
+
+	urlStore := deps.URLStore
+	if urlStore == nil {
+		urlStore = urlmanager.NewManager()
+	}
+
+	sessionStore := deps.SessionStore
+	if sessionStore == nil {
+		sessionStore = state.NewCheckpointManager(cfg.CheckpointDir)
+	}
+
+	pageStore := deps.PageStore
+	if pageStore == nil {
+		pageStore = NewLocalPageStore(cfg.StorageDir)
+	}
+
+	frontierFactory := deps.FrontierFactory
+	if frontierFactory == nil {
+		frontierFactory = func(userDelay time.Duration, respectRobots bool, workerCount int) Frontier {
+			return NewHostFrontier(userDelay, respectRobots, workerCount)
+		}
 	}
 
 	var seedHost string
@@ -184,10 +214,10 @@ func NewController(cfg Config, mgr *urlmanager.Manager) (*Controller, error) {
 		})
 	}
 	wp.SetRobotsPolicy(robotsCache, respectRobots)
+	wp.SetPageStore(pageStore)
 
-	cm := state.NewCheckpointManager(cfg.CheckpointDir)
 	if cfg.InitialSequence > 0 {
-		cm.SetSaveCount(cfg.InitialSequence)
+		sessionStore.SetSaveCount(cfg.InitialSequence)
 	}
 
 	sessID := cfg.SessionID
@@ -205,8 +235,9 @@ func NewController(cfg Config, mgr *urlmanager.Manager) (*Controller, error) {
 	return &Controller{
 		config:            cfg,
 		sessionID:         sessID,
-		urlManager:        mgr,
-		checkpointManager: cm,
+		urlStore:          urlStore,
+		sessionStore:      sessionStore,
+		frontierFactory:   frontierFactory,
 		workerPool:        wp,
 		fetcher:           f,
 		robotsCache:       robotsCache,
@@ -265,11 +296,11 @@ func (c *Controller) Run(parentCtx context.Context) error {
 	// In a fresh crawl, the seed URL is scheduled into URLManager and enqueued into HostFrontier.
 	// In a recovered session, HostFrontier is reconstructed from both pending and retrying items
 	// in URLManager, preserving RetryCount and future NextRetryAt backoff windows.
-	frontier := NewHostFrontier(c.config.EffectiveDomainDelay(), c.config.EffectiveRespectRobots(), min(c.config.WorkerCount, 3))
+	frontier := c.frontierFactory(c.config.EffectiveDomainDelay(), c.config.EffectiveRespectRobots(), min(c.config.WorkerCount, 3))
 	nowInit := time.Now()
 
 	if !c.isResumed {
-		sched, normStartURL, err := c.urlManager.TrySchedule(c.config.StartURL, 0)
+		sched, normStartURL, err := c.urlStore.TrySchedule(c.config.StartURL, 0)
 		if err != nil {
 			return fmt.Errorf("failed to schedule seed URL: %w", err)
 		}
@@ -277,14 +308,14 @@ func (c *Controller) Run(parentCtx context.Context) error {
 			frontier.Enqueue(Job{URL: normStartURL, Depth: 0}, nowInit)
 		}
 	} else {
-		for _, item := range c.urlManager.GetPendingItems() {
+		for _, item := range c.urlStore.GetPendingItems() {
 			frontier.Enqueue(Job{
 				URL:        item.Normalized,
 				Depth:      item.Depth,
 				RetryCount: item.RetryCount,
 			}, nowInit)
 		}
-		for _, item := range c.urlManager.GetRetryingItems() {
+		for _, item := range c.urlStore.GetRetryingItems() {
 			job := Job{
 				URL:        item.Normalized,
 				Depth:      item.Depth,
@@ -339,7 +370,7 @@ func (c *Controller) Run(parentCtx context.Context) error {
 		delta := now.Sub(pausedAt)
 		if delta > 0 {
 			frontier.ShiftBackoffs(delta, now)
-			c.urlManager.ShiftRetryingNextRetryAt(delta)
+			c.urlStore.ShiftRetryingNextRetryAt(delta)
 		}
 		pausedAt = now
 	}
@@ -467,7 +498,7 @@ func (c *Controller) Run(parentCtx context.Context) error {
 
 			// Mark URL as in_progress immediately upon dispatch into the channel.
 			// Check error to ensure accounting consistency between inFlight and URL Manager.
-			if err := c.urlManager.MarkInProgress(nextJob.URL); err != nil {
+			if err := c.urlStore.MarkInProgress(nextJob.URL); err != nil {
 				log.Printf("[Controller WARN] failed transitioning %s to in_progress: %v", nextJob.URL, err)
 				inFlight--
 			}
@@ -618,7 +649,7 @@ func (c *Controller) closeDone() {
 // If allowNewPending is true, newly discovered links and retry jobs are queued into HostFrontier.
 // If allowNewPending is false (e.g. during shutdown), newly discovered links and retrying URLs are
 // recorded in URLManager for checkpoint durability without queuing dispatch jobs.
-func (c *Controller) handleCrawlResult(res CrawlResult, frontier *HostFrontier, allowNewPending bool) {
+func (c *Controller) handleCrawlResult(res CrawlResult, frontier Frontier, allowNewPending bool) {
 	now := time.Now()
 	hostKey := normalizeHostKey(res.URL)
 
@@ -638,7 +669,7 @@ func (c *Controller) handleCrawlResult(res CrawlResult, frontier *HostFrontier, 
 
 		if res.HasRetryAfter && policy.ExceedsMax(res.RetryAfter) {
 			failErr := fmt.Errorf("%w: Retry-After %v exceeds max backoff %v", res.Error, res.RetryAfter, policy.Max)
-			if err := c.urlManager.MarkFailed(res.URL, res.StatusCode, failErr); err != nil {
+			if err := c.urlStore.MarkFailed(res.URL, res.StatusCode, failErr); err != nil {
 				log.Printf("[Controller WARN] failed transitioning %s to failed: %v", res.URL, err)
 			}
 			return
@@ -653,7 +684,7 @@ func (c *Controller) handleCrawlResult(res CrawlResult, frontier *HostFrontier, 
 				delay = policy.FullJitter(res.RetryCount)
 			}
 			nextAt := now.Add(delay)
-			if err := c.urlManager.MarkRetrying(res.URL, res.StatusCode, res.Error, nextCount, nextAt); err != nil {
+			if err := c.urlStore.MarkRetrying(res.URL, res.StatusCode, res.Error, nextCount, nextAt); err != nil {
 				log.Printf("[Controller WARN] failed transitioning %s to retrying: %v", res.URL, err)
 			}
 			if allowNewPending && frontier != nil {
@@ -669,7 +700,7 @@ func (c *Controller) handleCrawlResult(res CrawlResult, frontier *HostFrontier, 
 			return
 		}
 
-		if err := c.urlManager.MarkFailed(res.URL, res.StatusCode, res.Error); err != nil {
+		if err := c.urlStore.MarkFailed(res.URL, res.StatusCode, res.Error); err != nil {
 			log.Printf("[Controller WARN] failed transitioning %s to failed: %v", res.URL, err)
 		}
 		if allowNewPending && frontier != nil && (res.StatusCode == http.StatusTooManyRequests || (res.HasRetryAfter && !policy.ExceedsMax(res.RetryAfter))) {
@@ -684,7 +715,7 @@ func (c *Controller) handleCrawlResult(res CrawlResult, frontier *HostFrontier, 
 
 	// Rule 1: Mark completed only when HTML was successfully saved to disk.
 	// Record size, duration, and saved file path metadata.
-	if err := c.urlManager.MarkCompletedWithMetadata(res.URL, res.StatusCode, res.Size, res.Duration, res.SavedPath); err != nil {
+	if err := c.urlStore.MarkCompletedWithMetadata(res.URL, res.StatusCode, res.Size, res.Duration, res.SavedPath); err != nil {
 		log.Printf("[Controller WARN] failed transitioning %s to completed: %v", res.URL, err)
 	}
 
@@ -704,7 +735,7 @@ func (c *Controller) saveCheckpoint(reason string) error {
 }
 
 func (c *Controller) doSaveCheckpoint(reason string) (*state.Checkpoint, error) {
-	snap := c.urlManager.Snapshot()
+	snap := c.urlStore.Snapshot()
 
 	respectRobots := c.config.EffectiveRespectRobots()
 	domainDelayMs := c.config.EffectiveDomainDelay().Milliseconds()
@@ -724,7 +755,7 @@ func (c *Controller) doSaveCheckpoint(reason string) (*state.Checkpoint, error) 
 
 	totalElapsed := c.CumulativeElapsed()
 
-	cp, err := c.checkpointManager.Save(c.sessionID, checkpointCfg, snap, totalElapsed)
+	cp, err := c.sessionStore.Save(c.sessionID, checkpointCfg, snap, totalElapsed)
 	if err != nil {
 		log.Printf("[Checkpoint WARN] Failed saving %s checkpoint: %v", reason, err)
 		return nil, err
@@ -771,28 +802,37 @@ func (c *Controller) CreateCheckpoint() (*state.Checkpoint, error) {
 
 // scheduleDiscoveredLinks filters and schedules newly extracted hyperlinks.
 // Only the Controller modifies the scheduling state; workers only return discovered URLs.
-func (c *Controller) scheduleDiscoveredLinks(frontier *HostFrontier, links []string, nextDepth int, allowNewPending bool, now time.Time) {
+func (c *Controller) scheduleDiscoveredLinks(frontier Frontier, links []string, nextDepth int, allowNewPending bool, now time.Time) {
 	// Respect max depth bound (MaxDepth < 0 disables depth limit; 0 limits to seed URL)
 	if c.config.MaxDepth >= 0 && nextDepth > c.config.MaxDepth {
 		return
 	}
 
+	// Hoist TotalDiscovered lookup before the loop to avoid per-link GetStats() scans (D-04, PERF-01).
+	discovered := 0
+	if c.config.MaxPages > 0 {
+		discovered = c.urlStore.GetStats().TotalDiscovered
+		if discovered >= c.config.MaxPages {
+			return
+		}
+	}
+
 	for _, link := range links {
 		// Respect max pages limit if configured (includes seed URL)
-		if c.config.MaxPages > 0 {
-			stats := c.urlManager.GetStats()
-			if stats.TotalDiscovered >= c.config.MaxPages {
-				return
-			}
+		if c.config.MaxPages > 0 && discovered >= c.config.MaxPages {
+			return
 		}
 
 		// Atomically attempt to schedule link
-		newlyScheduled, normURL, err := c.urlManager.TrySchedule(link, nextDepth)
-		if err == nil && newlyScheduled && allowNewPending && frontier != nil {
-			frontier.Enqueue(Job{
-				URL:   normURL,
-				Depth: nextDepth,
-			}, now)
+		newlyScheduled, normURL, err := c.urlStore.TrySchedule(link, nextDepth)
+		if err == nil && newlyScheduled {
+			discovered++
+			if allowNewPending && frontier != nil {
+				frontier.Enqueue(Job{
+					URL:   normURL,
+					Depth: nextDepth,
+				}, now)
+			}
 		}
 	}
 }
@@ -817,9 +857,11 @@ func (c *Controller) IsResumed() bool {
 	return c.isResumed
 }
 
-// CheckpointManager returns the associated CheckpointManager.
+// CheckpointManager returns the associated CheckpointManager when backed by the default store,
+// or nil if a custom SessionStore was injected via NewControllerWithDeps.
 func (c *Controller) CheckpointManager() *state.CheckpointManager {
-	return c.checkpointManager
+	cm, _ := c.sessionStore.(*state.CheckpointManager)
+	return cm
 }
 
 // GetWorkerStates returns the live worker monitor data.
@@ -829,10 +871,17 @@ func (c *Controller) GetWorkerStates() []WorkerInfo {
 
 // GetStats retrieves URL tracking statistics.
 func (c *Controller) GetStats() urlmanager.Stats {
-	return c.urlManager.GetStats()
+	return c.urlStore.GetStats()
 }
 
-// GetURLManager exposes the underlying URL Manager for inspection.
+// GetURLManager exposes the underlying URL Manager when backed by the default store,
+// or nil if a custom URLStore was injected via NewControllerWithDeps.
 func (c *Controller) GetURLManager() *urlmanager.Manager {
-	return c.urlManager
+	mgr, _ := c.urlStore.(*urlmanager.Manager)
+	return mgr
+}
+
+// GetURLStore exposes the underlying URLStore interface.
+func (c *Controller) GetURLStore() URLStore {
+	return c.urlStore
 }
