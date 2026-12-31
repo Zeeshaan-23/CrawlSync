@@ -211,34 +211,46 @@ document.addEventListener('DOMContentLoaded', () => {
   if (btnCloseStartModal) btnCloseStartModal.addEventListener('click', closeStartModal);
   if (btnCancelStartModal) btnCancelStartModal.addEventListener('click', closeStartModal);
 
+  // Unlimited depth disables the numeric depth input; a resumed crawl keeps its saved limits,
+  // so ticking Resume disables every field whose value would be ignored.
+  const checkUnlimitedDepth = document.getElementById('input-crawl-max-depth-unlimited');
+  const inputMaxDepth = document.getElementById('input-crawl-max-depth');
+  const savedConfigFields = [
+    'input-crawl-url', 'input-crawl-workers', 'input-crawl-max-pages', 'input-crawl-max-depth-unlimited',
+    'input-crawl-domain-delay', 'input-crawl-max-retries', 'input-crawl-same-domain'
+  ].map((id) => document.getElementById(id));
+  const syncFormFields = () => {
+    const resuming = Boolean(document.getElementById('input-crawl-resume')?.checked);
+    savedConfigFields.forEach((field) => { if (field) field.disabled = resuming; });
+    if (inputMaxDepth) inputMaxDepth.disabled = resuming || Boolean(checkUnlimitedDepth?.checked);
+  };
+
   // Resume checkbox toggles URL requirement
   const checkResume = document.getElementById('input-crawl-resume');
   const inputUrl = document.getElementById('input-crawl-url');
   if (checkResume && inputUrl) {
     checkResume.addEventListener('change', () => {
       if (checkResume.checked) {
-        inputUrl.placeholder = 'Optional when resuming from checkpoint';
+        inputUrl.placeholder = 'Uses the saved crawl and its settings';
         inputUrl.required = false;
       } else {
         inputUrl.placeholder = 'https://example.com';
         inputUrl.required = true;
       }
+      syncFormFields();
     });
   }
 
   // Unlimited depth checkbox toggles numeric depth input
-  const checkUnlimitedDepth = document.getElementById('input-crawl-max-depth-unlimited');
-  const inputMaxDepth = document.getElementById('input-crawl-max-depth');
   if (checkUnlimitedDepth && inputMaxDepth) {
     checkUnlimitedDepth.addEventListener('change', () => {
       if (checkUnlimitedDepth.checked) {
-        inputMaxDepth.disabled = true;
         inputMaxDepth.required = false;
       } else {
-        inputMaxDepth.disabled = false;
         inputMaxDepth.required = true;
         if (!inputMaxDepth.value) inputMaxDepth.value = '2';
       }
+      syncFormFields();
     });
   }
 
@@ -263,19 +275,22 @@ document.addEventListener('DOMContentLoaded', () => {
       const retryFailedVal = document.getElementById('input-crawl-retry-failed')?.checked ?? false;
 
       const payload = {
-        workers: workersVal,
-        max_pages: maxPagesVal,
-        max_depth: maxDepthVal,
         timeout_seconds: timeoutVal,
-        domain_delay_ms: domainDelayVal,
-        max_retries: maxRetriesVal,
-        same_domain: sameDomainVal,
         resume: isResume,
         retry_failed: retryFailedVal
       };
 
-      if (urlVal) {
-        payload.url = urlVal;
+      // When resuming, leave these out so the server uses the values saved in the checkpoint.
+      if (!isResume) {
+        Object.assign(payload, {
+          workers: workersVal,
+          max_pages: maxPagesVal,
+          max_depth: maxDepthVal,
+          domain_delay_ms: domainDelayVal,
+          max_retries: maxRetriesVal,
+          same_domain: sameDomainVal
+        });
+        if (urlVal) payload.url = urlVal;
       }
 
       const submitBtn = document.getElementById('btn-submit-start-crawl');
